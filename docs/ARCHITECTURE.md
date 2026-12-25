@@ -12,6 +12,7 @@ OMI is a small RISC-V SoC built in verified phases:
 | 6 | Bus error monitor (ERRLOG snoop) → CPU IRQ bit 5 | `tb/tb_bus_err_mon.v` (26 checks), `tb/tb_soc_top.v` (21 end-to-end checks; deliberate locked write serviced via IRQ) |
 | 7 | Bit-level UART TX/RX (8N1, 16x oversampling) behind the byte interface | `tb/tb_uart_serial.v` (28 checks), `tb/tb_soc_top.v` (21 checks; SERIAL loopback TX->RX) |
 | 8 | GPIO slave (8 pins, edge IRQ via INTC bit 6) | `tb/tb_gpio.v` (44 checks), `tb/tb_soc_top.v` (21 checks; GPIO pin loopback) |
+| 9 | Precise bus-error trap (OMI AXI adapter, CPU IRQ2) | `tb/tb_picorv32_adapter.v` (14 checks), `tb/tb_soc_top.v` (21 checks; mb[12]=fault PC+4) |
 
 ## Why AXI4-Lite (not full AXI4)
 
@@ -80,15 +81,27 @@ programming; `tools/make_demo_firmware.py` generates both images.
   remains available but defaults off at top level - loopback is now
   external serial wiring (the SoC TB connects TX pin to RX pin).
 - **ERRLOG** (`omi_bus_err_mon`, Phase 6): snoops the CPU AXI master
-  port; on BRESP/RRESP != OKAY it latches {addr, data, resp, is_write},
-  increments a count, and asserts CPU `irq[5]` (level, while ERR_STATUS
-  sticky & CTRL.IRQ_EN). Reading ERR_STATUS returns the flags then
+  port; on BRESP/RRESP != OKAY it latches {addr, data, resp, is_write}
+  and increments a count. Reading ERR_STATUS returns the flags then
   clears the sticky (ADDR/DATA/COUNT persist; latest error wins). This
-  closes the hole that PicoRV32's AXI adapter ignores error responses:
-  e.g. the demo's post-lock SEC_POLICY store is now serviced by the
-  handler (mailbox[8..10]) instead of only being caught by readback.
-  The read-clear is guarded by the pre-edge sticky value so an error
-  landing on the STATUS-read handshake edge is not lost.
+  Historically (Phase 6) it also raised a deferred CPU `irq[5]`; Phase 9
+  replaced that path (see below) - ERRLOG is now log-only at top level
+  (its `irq_o` unconnected, CPU bit5 tied 0), still mailbox-serviced by
+  the handler (mailbox[8..10]).  The read-clear is guarded by the
+  pre-edge sticky value so an error landing on the STATUS-read
+  handshake edge is not lost.
+- **Precise bus errors** (`omi_picorv32_axi_adapter`, Phase 9): the
+  vendored `picorv32_axi` wrapper (no BRESP/RRESP inputs) is replaced
+  by the native `picorv32` core plus this adapter.  On SLVERR/DECERR it
+  completes the native transaction with read data suppressed to 0 (or
+  the store dropped) and pulses core `irq[2]` for the completion cycle;
+  with `MASKED_IRQ=0x3`/`LATCHED_IRQ[2]=1` the core traps at the
+  faulting instruction's retirement (handler q0 = faulting PC+4,
+  demo-verified: store at 0x154 -> mb[12]=0x158), latest fault record
+  on `fault_*_o`.  A level-hold instead of the pulse would re-latch
+  pending at the entry edge and double-trap.  Fetch faults raise the
+  same pulse but complete with instruction word 0 (illegal-instruction
+  IRQ masked) - not precise; data faults are.
 - **GPIO** (`omi_gpio_axi_lite`, Phase 8): `DATA` (output latch; reads
   mux latch-vs-pin by DIR), `DIR` (1=output), `INT_EN`, `INT_STATUS`
   (rising-edge capture on the 2-flop-synchronised pins, write-1-to-clear;
@@ -199,16 +212,19 @@ The block is a policy store for the root of trust. Intended boot flow:
   INTC
   has no priorities (handler checks q1 bits in fixed order) and EOI is
   diagnostic only. Serial RX framing errors are pulsed out of
-  `omi_uart_rx` but not yet recorded in a UART status register.
+  `omi_uart_rx` but not yet recorded in a UART status register. Bus
+  traps are precise for data accesses; instruction-fetch faults are
+  logged/raised but complete with word 0 (see Phase 9 bullet).
 - Simulation-verified with Icarus Verilog (`-g2012`); Yosys frontend
   elaboration is clean (no latches). No timing sign-off, CDC, or formal
   protocol proofs are claimed.
 
-## Next steps (suggested Phase 9+)
+## Next steps (suggested Phase 10+)
 
-1. Precise bus-error handling: replace/extend the PicoRV32 AXI adapter
-   so an erroring load's result is suppressed and the faulting PC is
-   exact (today irq[5] is a deferred, latest-wins notification).
+1. Fetch-precise bus errors (today data faults trap precisely; fetch
+   faults complete with word 0) and/or an exception entry that can
+   skip/emulate the faulting load.
+2. DMA master slave on the same interconnect.
 3. INTC priorities/claim-complete semantics if source count grows.
 4. AXI protocol formal checks (SVA) or a cocotb randomized bus test.
 5. Block-RAM SRAM variant and a synthesis/timing pass with a full

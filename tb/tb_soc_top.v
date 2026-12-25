@@ -48,6 +48,7 @@ module tb_soc_top;
     localparam [31:0] MB_ERR_ADDR = 32'h0000_2024;
     localparam [31:0] MB_ERR_DATA = 32'h0000_2028;
     localparam [31:0] MB_IRQ_GPIO = 32'h0000_202C;
+    localparam [31:0] MB_FAULT_PC = 32'h0000_2030;   // precise bus-error q0 (Phase 9)
     localparam [31:0] MAGIC      = 32'h4F4D_494F;
     localparam integer MAX_CYCLES = 200000;
 
@@ -95,8 +96,8 @@ module tb_soc_top;
     integer cap_n;
 
     always @(posedge clk) begin
-        if ((dut.cpu_eoi[6:3] != 4'b0000) && !eoi_prev_any) eoi_rises = eoi_rises + 1;
-        eoi_prev_any <= (dut.cpu_eoi[6:3] != 4'b0000);
+        if ((dut.cpu_eoi[6:2] != 5'b00000) && !eoi_prev_any) eoi_rises = eoi_rises + 1;
+        eoi_prev_any <= (dut.cpu_eoi[6:2] != 5'b00000);
         if (lock_violation_o) pulse_count = pulse_count + 1;
         if (timer_irq_o) irq_high_cycles = irq_high_cycles + 1;
         if (uart_tx_valid_o) begin cap[cap_n] = uart_tx_data_o; cap_n = cap_n + 1; end
@@ -135,7 +136,8 @@ module tb_soc_top;
                 dut.u_sram0.mem[MB_ERR_ST >> 2]   !== 32'h0000_000B ||
                 dut.u_sram0.mem[MB_ERR_ADDR >> 2] !== 32'h1000_0004 ||
                 dut.u_sram0.mem[MB_ERR_DATA >> 2] !== 32'hFFFF_FFFF ||
-                dut.u_sram0.mem[MB_IRQ_GPIO >> 2] !== 32'h0000_0001) begin
+                dut.u_sram0.mem[MB_IRQ_GPIO >> 2] !== 32'h0000_0001 ||
+                dut.u_sram0.mem[MB_FAULT_PC >> 2] !== 32'h0000_0158) begin
                 errors = errors + 1;
                 $display("FAIL [%0s] mailbox pol=%h ctrl=%h hash=%h uart=%h timer=%h",
                          tag, dut.u_sram0.mem[MB_POLICY >> 2], dut.u_sram0.mem[MB_CTRL >> 2],
@@ -146,6 +148,7 @@ module tb_soc_top;
                 $display("FAIL [%0s] errlog mailbox st=%h addr=%h data=%h",
                          tag, dut.u_sram0.mem[MB_ERR_ST >> 2], dut.u_sram0.mem[MB_ERR_ADDR >> 2],
                          dut.u_sram0.mem[MB_ERR_DATA >> 2]);
+                $display("FAIL [%0s] faultpc mailbox q0=%h (exp 158)", tag, dut.u_sram0.mem[MB_FAULT_PC >> 2]);
                 $display("FAIL [%0s] gpio mailbox int_status=%h",
                          tag, dut.u_sram0.mem[MB_IRQ_GPIO >> 2]);
             end
@@ -195,6 +198,7 @@ module tb_soc_top;
             dut.u_sram0.mem[MB_ERR_ADDR >> 2] = 32'h0;
             dut.u_sram0.mem[MB_ERR_DATA >> 2] = 32'h0;
             dut.u_sram0.mem[MB_IRQ_GPIO >> 2] = 32'h0;
+            dut.u_sram0.mem[MB_FAULT_PC >> 2] = 32'h0;
         end
     endtask
 

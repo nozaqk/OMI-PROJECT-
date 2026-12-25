@@ -3,7 +3,8 @@
 //----------------------------------------------------------------------------
 // OMI SoC - Phase 3 top level, extended in Phase 4 (ROM boot, UART, timer)
 // Phase 5 (interrupt controller + CPU IRQ path), Phase 6 (bus-error monitor),
-// Phase 7 (bit-level serial UART engines) and Phase 8 (GPIO)
+// Phase 7 (bit-level serial UART engines), Phase 8 (GPIO) and Phase 9
+// (precise bus-error trap via OMI AXI adapter around the native core)
 //
 //   +-------------------+      AXI4-Lite       +----------------------+
 //   | PicoRV32 (RV32I)  | -------------------> | omi_axi_lite_        |
@@ -37,15 +38,19 @@
 //
 // Interrupts (Phase 5): the INTC gates level sources into the CPU:
 // irq[3] = timer, irq[4] = UART RX, irq[6] = GPIO edge (Phase 8).
-// Bus errors (Phase 6) drive irq[5]
-// directly from omi_bus_err_mon, which snoops the CPU AXI port - the
-// PicoRV32 AXI adapter ignores BRESP/RRESP, so without the monitor an
-// SLVERR/DECERR response is invisible to the core.  CPU configuration:
-// ENABLE_IRQ=1, ENABLE_IRQ_TIMER=0, MASKED_IRQ=32'h7 (core-internal
-// timer/ebreak/buserror permanently masked), LATCHED_IRQ bits 3/4/5/6 = 0
-// (level-sensitive).  Handler entry is PROGADDR_IRQ = ROM+0x800.  The CPU
-// starts with all IRQs masked; firmware unmasks via maskirq after
-// configuring INTC/ERRLOG.
+// Bus errors are trapped precisely on irq[2] by the Phase 9 adapter
+// (omi_picorv32_axi_adapter): it watches BRESP/RRESP, suppresses error
+// read data to 0, and pulses irq[2] at the error completion cycle; the
+// core latches it (LATCHED_IRQ[2]) and traps at the faulting
+// instruction's retirement (q0 = faulting PC + 4).  The
+// Phase 6 ERRLOG snoop still logs every fault into its
+// registers (handler mailbox), but no longer drives a CPU IRQ (bit5=0).
+// CPU configuration: ENABLE_IRQ=1, ENABLE_IRQ_TIMER=0, MASKED_IRQ=32'h3
+// (core-internal timer/ebreak permanently masked; buserror OPEN),
+// LATCHED_IRQ bit2=1 (latched), bits 3/4/5/6 = 0 (level-sensitive).
+// Handler entry is PROGADDR_IRQ = ROM+0x800.  The CPU starts with all
+// IRQs masked; firmware unmasks via maskirq after configuring
+// INTC/ERRLOG.
 //
 // Reset architecture (intentional, security-relevant, unchanged):
 //   * por_n_i / rst_n_i are async-assert inputs conditioned by 2-flop
@@ -56,13 +61,16 @@
 //     therefore cannot rewrite a locked security configuration.
 //
 // Core notes:
-//   * PicoRV32's picorv32_axi_adapter has no BRESP/RRESP inputs: bus
-//     errors do not trap the core by themselves.  Phase 6 adds the
-//     ERRLOG snoop monitor: error responses raise irq[5] and are latched
-//     for the handler (the demo's locked-register attack store is
-//     serviced this way).  The core's internal buserror IRQ covers
-//     unaligned accesses only, and is masked here.  Firmware should still
-//     readback-verify security-relevant writes (the demo does).
+//   * Phase 6's ERRLOG snoop monitor made bus errors visible to the
+//     handler (deferred latest-wins notification on irq[5]).  Phase 9
+//     replaces the vendored picorv32_axi wrapper (no BRESP/RRESP inputs)
+//     with the native core plus omi_picorv32_axi_adapter, so data faults
+//     trap precisely on irq[2] (faulting load result suppressed to 0;
+//     q0 = faulting PC + 4).  ERRLOG keeps logging in parallel.  Fetch
+//     faults raise the same trap but complete with instruction word 0
+//     (illegal-instruction IRQ masked) - not precise, see adapter
+//     header.  Firmware should still readback-verify security-relevant
+//     writes (the demo does).
 //   * PCPI unused.  UART physical layer (Phase 7): omi_uart_tx/rx serial
 //     engines sit between the byte-level UART and the pins
 //     (uart_serial_tx_o / uart_serial_rx_i, 8N1 at clk/(16*BAUD_DIV)).
@@ -159,40 +167,63 @@ module omi_soc_top #(
     wire        trace_valid_unused;
     wire [35:0] trace_data_unused;
 
-    // interrupt sources into the CPU: bit3 = timer, bit4 = UART RX,
-    // bit5 = bus error (direct), bit6 = GPIO edge (via INTC)
+    // interrupt sources into the CPU: bit2 = precise bus error (Phase 9
+    // adapter), bit3 = timer, bit4 = UART RX, bit6 = GPIO edge (via INTC).
+    // bit5 tied 0: ERRLOG no longer drives a deferred CPU IRQ.
     wire [2:0]  intc_irq_vec;
     wire        errmon_irq;
     wire        gpio_irq_int;
-    wire [31:0] cpu_irq = {25'b0, intc_irq_vec[2], errmon_irq, intc_irq_vec[1], intc_irq_vec[0], 3'b000};
+    wire        bus_err_int;
+    wire [31:0] cpu_irq = {25'b0, intc_irq_vec[2], 1'b0, intc_irq_vec[1], intc_irq_vec[0], bus_err_int, 2'b00};
 
-    picorv32_axi #(
+    // Phase 9: native PicoRV32 core + OMI AXI adapter (precise bus errors).
+    // The vendored picorv32_axi wrapper is no longer used at top level.
+    wire        core_mem_valid, core_mem_ready;
+    wire [31:0] core_mem_addr, core_mem_wdata, core_mem_rdata;
+    wire [3:0]  core_mem_wstrb;
+    picorv32 #(
         .ENABLE_MUL      (0),
         .ENABLE_DIV      (0),
         .ENABLE_IRQ      (1),
+        .ENABLE_IRQ_QREGS(1),
         .ENABLE_IRQ_TIMER(0),
-        .MASKED_IRQ      (32'h0000_0007),   // mask core-internal srcs 0,1,2
-        .LATCHED_IRQ     (32'hFFFF_FF87),   // bits 3,4,5,6 level-sensitive (0x87: bits0-2 latched, 3-6 level)
+        .MASKED_IRQ      (32'h0000_0003),   // mask core srcs 0,1 (timer, ebreak); buserror (2) OPEN
+        .LATCHED_IRQ     (32'hFFFF_FF87),   // bit2 latched; bits 3-6 level-sensitive
         .COMPRESSED_ISA  (0),
+        .CATCH_MISALIGN  (1),
+        .CATCH_ILLINSN   (1),
         .PROGADDR_RESET  (PROGADDR_RESET),
         .PROGADDR_IRQ    (PROGADDR_IRQ),
         .STACKADDR       (SRAM_BYTES)       // top of SRAM; stack grows down
     ) u_cpu (
         .clk(clk_i), .resetn(rst_sync_n), .trap(trap_o),
-        .mem_axi_awvalid(cpu_awvalid), .mem_axi_awready(cpu_awready),
-        .mem_axi_awaddr(cpu_awaddr), .mem_axi_awprot(cpu_awprot),
-        .mem_axi_wvalid(cpu_wvalid), .mem_axi_wready(cpu_wready),
-        .mem_axi_wdata(cpu_wdata), .mem_axi_wstrb(cpu_wstrb),
-        .mem_axi_bvalid(cpu_bvalid), .mem_axi_bready(cpu_bready),
-        .mem_axi_arvalid(cpu_arvalid), .mem_axi_arready(cpu_arready),
-        .mem_axi_araddr(cpu_araddr), .mem_axi_arprot(cpu_arprot),
-        .mem_axi_rvalid(cpu_rvalid), .mem_axi_rready(cpu_rready),
-        .mem_axi_rdata(cpu_rdata),
+        .mem_valid(core_mem_valid), .mem_ready(core_mem_ready),
+        .mem_addr(core_mem_addr), .mem_wdata(core_mem_wdata), .mem_wstrb(core_mem_wstrb),
+        .mem_rdata(core_mem_rdata),
+        .mem_la_read(), .mem_la_write(), .mem_la_addr(), .mem_la_wdata(), .mem_la_wstrb(),
         .pcpi_valid(pcpi_valid_unused), .pcpi_insn(pcpi_insn_unused),
         .pcpi_rs1(pcpi_rs1_unused), .pcpi_rs2(pcpi_rs2_unused),
         .pcpi_wr(1'b0), .pcpi_rd(32'h0), .pcpi_wait(1'b0), .pcpi_ready(1'b0),
         .irq(cpu_irq), .eoi(cpu_eoi),
         .trace_valid(trace_valid_unused), .trace_data(trace_data_unused)
+    );
+
+    omi_picorv32_axi_adapter u_cpu_axi (
+        .clk(clk_i), .rst_n(rst_sync_n),
+        .mem_valid_i(core_mem_valid), .mem_ready_o(core_mem_ready),
+        .mem_addr_i(core_mem_addr), .mem_wdata_i(core_mem_wdata), .mem_wstrb_i(core_mem_wstrb),
+        .mem_rdata_o(core_mem_rdata),
+        .bus_err_o(bus_err_int),
+        .fault_addr_o(), .fault_resp_o(), .fault_write_o(),
+        .m_awvalid(cpu_awvalid), .m_awready(cpu_awready),
+        .m_awaddr(cpu_awaddr), .m_awprot(cpu_awprot),
+        .m_wvalid(cpu_wvalid), .m_wready(cpu_wready),
+        .m_wdata(cpu_wdata), .m_wstrb(cpu_wstrb),
+        .m_bvalid(cpu_bvalid), .m_bready(cpu_bready), .m_bresp(cpu_bresp),
+        .m_arvalid(cpu_arvalid), .m_arready(cpu_arready),
+        .m_araddr(cpu_araddr), .m_arprot(cpu_arprot),
+        .m_rvalid(cpu_rvalid), .m_rready(cpu_rready),
+        .m_rdata(cpu_rdata), .m_rresp(cpu_rresp)
     );
 
     //------------------------------------------------------------- interconnect

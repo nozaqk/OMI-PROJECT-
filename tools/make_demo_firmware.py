@@ -235,8 +235,8 @@ def build_app():
     a.sw(2, 9, 4)                                            # INTC ENABLE = timer|uart|gpio
     a.li(2, 1)
     a.sw(2, 9, 0)                                            # INTC CTRL global on
-    a.li(2, 0xFFFFFF87)   # unmask CPU bits 3,4,5,6 (timer, uart, bus-err, gpio)
-    a.maskirq(0, 2)                                          # CPU unmask bits 3,4,5,6
+    a.li(2, 0xFFFFFF83)   # unmask CPU bits 2,3,4,6 (precise buserr, timer, uart, gpio)
+    a.maskirq(0, 2)                                          # CPU unmask bits 2,3,4,6
     a.lw(8, 6, 0)                                            # drain stale loopback RX (e.g. 'M')
     a.li(2, 1)
     a.sw(2, 6, 16)                                           # UART CTRL irq_en=1
@@ -245,7 +245,7 @@ def build_app():
     a.li(2, 1)
     a.sw(2, 10, 16)                                          # ERRLOG CTRL irq_en=1
     a.li(2, 0xFFFF_FFFF)
-    a.sw(2, 1, 4)                                            # deliberate locked POLICY write -> SLVERR -> IRQ5
+    a.sw(2, 1, 4)                                            # deliberate locked POLICY write -> SLVERR -> precise IRQ2
     a.label("irq_poll_e")
     a.lw(8, 4, 32)
     a.beq(8, 0, "irq_poll_e")                                # mb[8] = handler-written error status
@@ -340,8 +340,11 @@ def build_handler():
     a.li(6, 1)
     a.sw(6, 2, 12)                                           # W1C clear bit0 (source clear before retirq)
     a.label("chk_err")
-    a.andi(5, 1, 32)                                         # bus-error bit5?
+    a.andi(5, 1, 4)                                          # precise bus-error bit2?
     a.beq(5, 0, "done")
+    a.getq(6, 0)                                             # q0 = return PC (faulting insn + 4)
+    a.li(2, 0x0000_2000)
+    a.sw(6, 2, 48)                                           # mb[12] = precise fault next-PC
     a.li(2, ERRLOG_BASE)
     a.lw(6, 2, 0)                                            # STATUS (clears sticky source)
     a.lw(5, 2, 4)                                            # ADDR

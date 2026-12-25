@@ -8,6 +8,7 @@
 #   make sim-errmon  Phase 6: bus error monitor unit test
 #   make sim-serial  Phase 7: bit-level UART TX/RX loopback test
 #   make sim-gpio    Phase 8: GPIO slave unit test
+#   make sim-adapter Phase 9: PicoRV32 AXI adapter (precise bus errors)
 #   make sim-soc     Phase 3+4: full SoC (ROM boots app on PicoRV32)
 #   make all         run everything
 #   make firmware    regenerate tb/firmware/{soc_demo,boot_rom}.hex
@@ -31,9 +32,10 @@ P5_RTL   := rtl/phase5/omi_intc_axi_lite.v
 P6_RTL   := rtl/phase6/omi_bus_err_mon.v
 P7_RTL   := rtl/phase7/omi_uart_tx.v rtl/phase7/omi_uart_rx.v
 P8_RTL   := rtl/phase8/omi_gpio_axi_lite.v
+P9_RTL   := rtl/phase9/omi_picorv32_axi_adapter.v
 P3_RTL   := rtl/phase3/omi_soc_top.v third_party/picorv32/picorv32.v
 
-all: sim-dec sim-ic sim-sec sim-periph sim-intc sim-errmon sim-serial sim-gpio sim-soc
+all: sim-dec sim-ic sim-sec sim-periph sim-intc sim-errmon sim-serial sim-gpio sim-adapter sim-soc
 
 $(BUILD):
 	mkdir -p $(BUILD)
@@ -87,9 +89,15 @@ sim-gpio: $(BUILD)
 	$(VVP) $(BUILD)/tb_gpio.vvp | tee $(BUILD)/gpio.log
 	@grep -q "TEST PASSED" $(BUILD)/gpio.log
 
+sim-adapter: $(BUILD)
+	$(IVERILOG) $(FLAGS) -o $(BUILD)/tb_picorv32_adapter.vvp \
+		$(P9_RTL) tb/tb_picorv32_adapter.v
+	$(VVP) $(BUILD)/tb_picorv32_adapter.vvp | tee $(BUILD)/adapter.log
+	@grep -q "TEST PASSED" $(BUILD)/adapter.log
+
 sim-soc: firmware $(BUILD)
 	$(IVERILOG) $(FLAGS) -o $(BUILD)/tb_soc_top.vvp \
-		$(P1_RTL) $(P2_RTL) $(P4_RTL) $(P5_RTL) $(P6_RTL) $(P7_RTL) $(P8_RTL) $(P3_RTL) tb/tb_soc_top.v
+		$(P1_RTL) $(P2_RTL) $(P4_RTL) $(P5_RTL) $(P6_RTL) $(P7_RTL) $(P8_RTL) $(P9_RTL) $(P3_RTL) tb/tb_soc_top.v
 	$(VVP) $(BUILD)/tb_soc_top.vvp | tee $(BUILD)/soc.log
 	@grep -q "TEST PASSED" $(BUILD)/soc.log
 
@@ -99,4 +107,4 @@ firmware:
 clean:
 	rm -rf $(BUILD)
 
-.PHONY: all sim-dec sim-ic sim-sec sim-periph sim-intc sim-errmon sim-serial sim-gpio sim-soc firmware clean
+.PHONY: all sim-dec sim-ic sim-sec sim-periph sim-intc sim-errmon sim-serial sim-gpio sim-adapter sim-soc firmware clean
