@@ -14,6 +14,7 @@ OMI is a small RISC-V SoC built in verified phases:
 | 8 | GPIO slave (8 pins, edge IRQ via INTC bit 6) | `tb/tb_gpio.v` (44 checks), `tb/tb_soc_top.v` (21 checks; GPIO pin loopback) |
 | 9 | Precise bus-error trap (OMI AXI adapter, CPU IRQ2) | `tb/tb_picorv32_adapter.v` (14 checks), `tb/tb_soc_top.v` (21 checks; mb[12]=fault PC+4) |
 | 10 | DMA copy engine + 2-to-1 AXI arbiter (CPU IRQ7) | `tb/tb_dma.v` (49 checks), `tb/tb_axi_lite_arbiter2.v` (9 checks), `tb/tb_soc_top.v` (24 checks) |
+| 11 | SPI master (modes 0-3 selectable, MSB/LSB, CPU IRQ8) | `tb/tb_spi_master.v` (53 checks), `tb/tb_soc_top.v` (24 checks; MOSI->MISO loopback) |
 
 ## Why AXI4-Lite (not full AXI4)
 
@@ -41,7 +42,7 @@ the same slave ports — the slaves already speak a clean channel protocol.
 - Slaves must accept AW and W independently (standard AXI-Lite practice);
   both OMI slaves do, and the Phase 2 TB tests W-before-AW directly.
 
-## Address map (v0.6)
+## Address map (v0.7)
 
 | Address | Size | Slave |
 |---------|------|-------|
@@ -53,6 +54,7 @@ the same slave ports — the slaves already speak a clean channel protocol.
 | `0x1000_4000` | 4 KiB window | ERRLOG (bus error monitor, Phase 6) |
 | `0x1000_5000` | 4 KiB window | GPIO (8 pins + edge IRQ, Phase 8) |
 | `0x1000_6000` | 4 KiB window | DMA registers (Phase 10; engine is bus master 1 via arbiter) |
+| `0x1000_7000` | 4 KiB window | SPI master (Phase 11) |
 | `0x2000_0000` | `ROM_DEPTH*4` (default 16 KiB) | Boot ROM (read-only; writes → SLVERR) |
 | anything else | — | DECERR |
 
@@ -120,11 +122,18 @@ programming; `tools/make_demo_firmware.py` generates both images.
   `STATUS` (BUSY/DONE/ERROR sticky, W1C), `WORDS_DONE`, `VERSION`.
   Bus errors stop the transfer with ERROR sticky; the level IRQ enters
   the INTC as local source 3 -> CPU `irq[7]`.
+- **SPI** (`omi_spi_master_axi_lite`, Phase 11): `CTRL` (START/IRQ_EN/
+  CPOL/CPHA/LSB_FIRST, sampled at START), `DIV` (sclk period =
+  2*DIV clk), `DATA` (TX write / RX read-clears-RX_VALID), `STATUS`
+  (BUSY/DONE W1C/RX_VALID/IRQ_PENDING), `VERSION`. One active-low CS,
+  8-bit frames; level IRQ (DONE & IRQ_EN) via INTC local source 4 ->
+  CPU `irq[8]`.
 - **INTC** (`omi_intc_axi_lite`, Phase 5): `CTRL` (GLOBAL_EN), `ENABLE`
   (per-source mask), `PENDING` (live sources & ENABLE), `VERSION`,
   `EOI_COUNT` (diagnostic rising-edge counter). Level-sensitive gated
   outputs feed CPU `irq[3]` (timer), `irq[4]` (UART RX), `irq[6]`
-  (GPIO, Phase 8) and `irq[7]` (DMA, Phase 10). The handler
+  (GPIO, Phase 8), `irq[7]` (DMA, Phase 10) and `irq[8]` (SPI,
+  Phase 11). The handler
   (in ROM at `0x2000_0800`, `PROGADDR_IRQ`) identifies sources from the
   PicoRV32 q1 pending mask, clears each source (timer STATUS read /
   UART DATA read), and `retirq`s. Two development catches are encoded in
@@ -219,7 +228,8 @@ The block is a policy store for the root of trust. Intended boot flow:
   The bus contract is the production one; only the content source differs.
 - DMA is single-beat, single-outstanding (no bursts or overlapping
   read/write pairs) and launched from the register snapshot taken at
-  START. GPIO has no
+  START. SPI is single-CS, fixed 8-bit frames, no FIFO (one frame in
+  flight; DATA/START while BUSY -> SLVERR). GPIO has no
   glitch filtering beyond the 2-flop synchronizer (single-cycle input
   pulses may or may not be captured) and rising-edge-only IRQ capture.
   INTC
@@ -232,11 +242,12 @@ The block is a policy store for the root of trust. Intended boot flow:
   elaboration is clean (no latches). No timing sign-off, CDC, or formal
   protocol proofs are claimed.
 
-## Next steps (suggested Phase 11+)
+## Next steps (suggested Phase 12+)
 
 1. Fetch-precise bus errors (today data faults trap precisely; fetch
-   faults complete with word 0) and/or an exception entry that can
-   skip/emulate the faulting load.
+   faults complete with word 0; the native core interface cannot
+   distinguish fetch from data reads without core changes) and/or an
+   exception entry that can skip/emulate the faulting load.
 2. INTC priorities/claim-complete semantics if source count grows.
 4. AXI protocol formal checks (SVA) or a cocotb randomized bus test.
 5. Block-RAM SRAM variant and a synthesis/timing pass with a full

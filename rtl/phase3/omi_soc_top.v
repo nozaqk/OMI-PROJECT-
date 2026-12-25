@@ -5,11 +5,11 @@
 // Phase 5 (interrupt controller + CPU IRQ path), Phase 6 (bus-error monitor),
 // Phase 7 (bit-level serial UART engines), Phase 8 (GPIO), Phase 9
 // (precise bus-error trap via OMI AXI adapter around the native core)
-// and Phase 10 (DMA master via 2-to-1 AXI arbiter)
+// Phase 10 (DMA master via 2-to-1 AXI arbiter) and Phase 11 (SPI master)
 //
 //   +-------------------+      AXI4-Lite       +----------------------+
 //   | PicoRV32 (RV32I)  | -------------------> | omi_axi_lite_        |
-//   | picorv32_axi wrap |   2 masters (CPU+DMA), 9 slaves | interconnect         |
+//   | picorv32_axi wrap |   2 masters (CPU+DMA), 10 slaves | interconnect         |
 //   +---+------------+-+                      +----+---+---+----+---+
 //       | irq[6:3]   ^ eoi[6:3]                    |   |   |    |   |
 //       v            |                    slave0 SRAM |   |    |   |
@@ -30,6 +30,7 @@
 //   0x1000_4000  ERRLOG, 4 KiB window                        - Phase 6 bus-error log
 //   0x1000_5000  GPIO, 4 KiB window                          - Phase 8 GPIO + edge IRQ
 //   0x1000_6000  DMA, 4 KiB window                           - Phase 10 DMA regs (DMA is bus master 1)
+//   0x1000_7000  SPI, 4 KiB window                           - Phase 11 SPI master + IRQ
 //   0x2000_0000  ROM, ROM_DEPTH*4 bytes (default 16 KiB)    - Phase 4 boot
 //   everything else: DECERR from the interconnect
 //
@@ -94,6 +95,7 @@ module omi_soc_top #(
     parameter [31:0]  ERRLOG_BASE = 32'h1000_4000,
     parameter [31:0]  GPIO_BASE  = 32'h1000_5000,
     parameter [31:0]  DMA_BASE   = 32'h1000_6000,
+    parameter [31:0]  SPI_BASE   = 32'h1000_7000,
     parameter [31:0]  ROM_BASE   = 32'h2000_0000,
     parameter [31:0]  PROGADDR_RESET = 32'h2000_0000,     // ROM entry (boot code)
     parameter [31:0]  PROGADDR_IRQ   = 32'h2000_0800,     // ROM+0x800 handler
@@ -127,6 +129,12 @@ module omi_soc_top #(
     input  wire        uart_serial_rx_i,    // Phase 7 serial RX pin
     output wire        uart_irq_o,
 
+    // SPI pins (Phase 11)
+    output wire        spi_sclk_o,
+    output wire        spi_mosi_o,
+    input  wire        spi_miso_i,
+    output wire        spi_cs_o,
+
     // GPIO pins (Phase 8; gpio_oe_o steers the pad IO buffers)
     output wire [7:0]  gpio_o,
     input  wire [7:0]  gpio_i,
@@ -135,14 +143,14 @@ module omi_soc_top #(
     // timer / interrupt controller observability
     output wire        timer_irq_o,
     output wire        timer_expired_o,
-    output wire [3:0]  intc_pending_o,
+    output wire [4:0]  intc_pending_o,
 
     output wire        trap_o         // core trap/halt indication
 );
 
     localparam [31:0] SRAM_BYTES = SRAM_DEPTH * 4;
     localparam [31:0] ROM_BYTES  = ROM_DEPTH * 4;
-    localparam integer NUM_SLAVES = 9;
+    localparam integer NUM_SLAVES = 10;
 
     //---------------------------------------------------- reset synchronizers
     wire por_sync_n, rst_sync_n;
@@ -198,13 +206,14 @@ module omi_soc_top #(
 
     // interrupt sources into the CPU: bit2 = precise bus error (Phase 9
     // adapter), bit3 = timer, bit4 = UART RX, bit6 = GPIO edge (via INTC),
-    // bit7 = DMA done/error (via INTC).  bit5 tied 0: ERRLOG log-only.
-    wire [3:0]  intc_irq_vec;
+    // bit7 = DMA done/error, bit8 = SPI done (via INTC).  bit5 tied 0.
+    wire [4:0]  intc_irq_vec;
     wire        errmon_irq;
     wire        gpio_irq_int;
     wire        dma_irq_int;
+    wire        spi_irq_int;
     wire        bus_err_int;
-    wire [31:0] cpu_irq = {24'b0, intc_irq_vec[3], intc_irq_vec[2], 1'b0, intc_irq_vec[1], intc_irq_vec[0], bus_err_int, 2'b00};
+    wire [31:0] cpu_irq = {23'b0, intc_irq_vec[4], intc_irq_vec[3], intc_irq_vec[2], 1'b0, intc_irq_vec[1], intc_irq_vec[0], bus_err_int, 2'b00};
 
     // Phase 9: native PicoRV32 core + OMI AXI adapter (precise bus errors).
     // The vendored picorv32_axi wrapper is no longer used at top level.
@@ -218,7 +227,7 @@ module omi_soc_top #(
         .ENABLE_IRQ_QREGS(1),
         .ENABLE_IRQ_TIMER(0),
         .MASKED_IRQ      (32'h0000_0003),   // mask core srcs 0,1 (timer, ebreak); buserror (2) OPEN
-        .LATCHED_IRQ     (32'hFFFF_FF07),   // bits0-2 latched; bits 3-7 level-sensitive
+        .LATCHED_IRQ     (32'hFFFF_FE07),   // bits0-2 latched; bits 3-8 level-sensitive (INTC lines)
         .COMPRESSED_ISA  (0),
         .CATCH_MISALIGN  (1),
         .CATCH_ILLINSN   (1),
@@ -289,8 +298,8 @@ module omi_soc_top #(
 
     omi_axi_lite_interconnect #(
         .NUM_SLAVES(NUM_SLAVES),
-        .SLAVE_BASE({DMA_BASE, GPIO_BASE, ERRLOG_BASE, INTC_BASE, TIMER_BASE, UART_BASE, ROM_BASE, SEC_BASE, 32'h0000_0000}),
-        .SLAVE_SIZE({32'h0000_1000, 32'h0000_1000, 32'h0000_1000, 32'h0000_1000, 32'h0000_1000, 32'h0000_1000, ROM_BYTES,
+        .SLAVE_BASE({SPI_BASE, DMA_BASE, GPIO_BASE, ERRLOG_BASE, INTC_BASE, TIMER_BASE, UART_BASE, ROM_BASE, SEC_BASE, 32'h0000_0000}),
+        .SLAVE_SIZE({32'h0000_1000, 32'h0000_1000, 32'h0000_1000, 32'h0000_1000, 32'h0000_1000, 32'h0000_1000, 32'h0000_1000, ROM_BYTES,
                      32'h0000_1000, SRAM_BYTES})
     ) u_bus (
         .clk(clk_i), .rst_n(rst_sync_n),
@@ -418,10 +427,10 @@ module omi_soc_top #(
     );
 
     //-------------------------------------------------------------- slave 5: INTC
-    omi_intc_axi_lite #(.BASE_ADDR(INTC_BASE), .NUM_IRQ(4)) u_intc (
+    omi_intc_axi_lite #(.BASE_ADDR(INTC_BASE), .NUM_IRQ(5)) u_intc (
         .clk(clk_i), .rst_n(rst_sync_n),
-        .irq_i({dma_irq_int, gpio_irq_int, uart_irq_int, timer_irq_o}),
-        .eoi_i({cpu_eoi[7], cpu_eoi[6], cpu_eoi[4], cpu_eoi[3]}),
+        .irq_i({spi_irq_int, dma_irq_int, gpio_irq_int, uart_irq_int, timer_irq_o}),
+        .eoi_i({cpu_eoi[8], cpu_eoi[7], cpu_eoi[6], cpu_eoi[4], cpu_eoi[3]}),
         .irq_o(intc_irq_vec),
         .pending_o(intc_pending_o),
         .s_awaddr(s_awaddr[5*32 +: 32]), .s_awprot(s_awprot[5*3 +: 3]),
@@ -488,6 +497,22 @@ module omi_soc_top #(
         .m_bvalid(dma_bvalid), .m_bready(dma_bready), .m_bresp(dma_bresp),
         .m_arvalid(dma_arvalid), .m_arready(dma_arready), .m_araddr(dma_araddr), .m_arprot(dma_arprot),
         .m_rvalid(dma_rvalid), .m_rready(dma_rready), .m_rdata(dma_rdata), .m_rresp(dma_rresp)
+    );
+
+    //-------------------------------------------------------------- slave 9: SPI
+    omi_spi_master_axi_lite #(.BASE_ADDR(SPI_BASE)) u_spi (
+        .clk(clk_i), .rst_n(rst_sync_n),
+        .sclk_o(spi_sclk_o), .mosi_o(spi_mosi_o), .miso_i(spi_miso_i), .cs_o(spi_cs_o),
+        .irq_o(spi_irq_int),
+        .s_awaddr(s_awaddr[9*32 +: 32]), .s_awprot(s_awprot[9*3 +: 3]),
+        .s_awvalid(s_awvalid[9]), .s_awready(s_awready[9]),
+        .s_wdata(s_wdata[9*32 +: 32]), .s_wstrb(s_wstrb[9*4 +: 4]),
+        .s_wvalid(s_wvalid[9]), .s_wready(s_wready[9]),
+        .s_bresp(s_bresp[9*2 +: 2]), .s_bvalid(s_bvalid[9]), .s_bready(s_bready[9]),
+        .s_araddr(s_araddr[9*32 +: 32]), .s_arprot(s_arprot[9*3 +: 3]),
+        .s_arvalid(s_arvalid[9]), .s_arready(s_arready[9]),
+        .s_rdata(s_rdata[9*32 +: 32]), .s_rresp(s_rresp[9*2 +: 2]),
+        .s_rvalid(s_rvalid[9]), .s_rready(s_rready[9])
     );
 
     assign sec_policy_o = {8'h00, media_policy_o, key_policy_o, boot_mode_o};
