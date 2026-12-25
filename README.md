@@ -22,6 +22,11 @@ OMI is a small RISC-V SoC built one verified module at a time:
   CPU's built-in IRQ mechanism (handler in ROM, `maskirq`/`retirq`
   custom instructions). Firmware services both sources interrupt-driven
   in addition to the Phase 4 polling tests.
+- **Phase 6 — Bus error monitor:** snoop monitor on the CPU bus port
+  latches SLVERR/DECERR fault details (addr/data/resp/count) and raises
+  CPU IRQ bit 5 — the PicoRV32 AXI adapter ignores error responses, so
+  this makes locked-register/DECERR faults interrupt-visible. The demo's
+  deliberate post-lock attack store is serviced by the handler.
 
 Design rationale, address map, and limitations: see
 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
@@ -35,7 +40,8 @@ make sim-ic       # Phase 1 interconnect + SRAM
 make sim-sec      # Phase 2 security block
 make sim-periph   # Phase 4 ROM/UART/timer peripherals
 make sim-intc     # Phase 5 interrupt controller
-make sim-soc      # Full SoC: ROM boot + lock + UART/timer + IRQs + resets
+make sim-errmon   # Phase 6 bus error monitor
+make sim-soc      # Full SoC: ROM boot + lock + UART/timer + IRQs + bus errors + resets
 ```
 
 Requires `iverilog`/`vvp` on PATH (run from the repo root). Each test
@@ -50,13 +56,14 @@ rtl/phase1/  omi_addr_decoder.v            combinational window decoder
              omi_sram_axi_lite.v           SRAM slave (boot image store)
 rtl/phase2/  omi_sec_ctrl.v                lockable security registers
 rtl/phase3/  omi_soc_top.v                 CPU + bus + security top level
+rtl/phase6/  omi_bus_err_mon.v             bus error snoop/log + IRQ
 rtl/phase5/  omi_intc_axi_lite.v           interrupt controller
 rtl/phase4/  omi_rom_axi_lite.v            boot ROM slave (read-only)
              omi_uart_axi_lite.v           UART register/byte interface
              omi_timer_axi_lite.v          one-shot timer
 third_party/picorv32/                      vendored PicoRV32 core (ISC)
 tb/          tb_addr_decoder.v  tb_axi_lite_interconnect.v
-             tb_sec_ctrl.v     tb_phase4_peripherals.v  tb_intc.v  tb_soc_top.v
+             tb_sec_ctrl.v     tb_phase4_peripherals.v  tb_intc.v  tb_bus_err_mon.v  tb_soc_top.v
              firmware/         demo firmware (.hex + generated .s listing)
 tools/       make_demo_firmware.py         tiny RV32I assembler for the demo
 docs/        ARCHITECTURE.md
@@ -71,6 +78,7 @@ docs/        ARCHITECTURE.md
 | `0x1000_1000` | UART |
 | `0x1000_2000` | TIMER |
 | `0x1000_3000` | INTC interrupt controller |
+| `0x1000_4000` | ERRLOG bus error monitor |
 | `0x2000_0000` | Boot ROM (reset vector here; boot code copies app to SRAM) |
 | other | DECERR |
 
@@ -78,5 +86,6 @@ docs/        ARCHITECTURE.md
 
 All phases simulate green (Icarus Verilog, `-g2012`). Known limits
 (single outstanding transaction, PicoRV32 adapter ignores bus error
-responses so firmware must readback-verify; INTC has no priorities) are
-documented in `docs/ARCHITECTURE.md` along with suggested Phase 6 work.
+responses are now latched + IRQ'd by ERRLOG, though still deferred
+rather than precise traps; INTC has no priorities) are documented in
+`docs/ARCHITECTURE.md` along with suggested Phase 7 work.

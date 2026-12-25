@@ -2,21 +2,20 @@
 // omi_soc_top.v
 //----------------------------------------------------------------------------
 // OMI SoC - Phase 3 top level, extended in Phase 4 (ROM boot, UART, timer)
-// and Phase 5 (interrupt controller + CPU IRQ path)
+// Phase 5 (interrupt controller + CPU IRQ path) and Phase 6 (bus-error monitor)
 //
 //   +-------------------+      AXI4-Lite       +----------------------+
 //   | PicoRV32 (RV32I)  | -------------------> | omi_axi_lite_        |
-//   | picorv32_axi wrap |   1 master, 6 slaves | interconnect         |
+//   | picorv32_axi wrap |   1 master, 7 slaves | interconnect         |
 //   +---+------------+-+                      +----+---+---+----+---+
-//       | irq[4:3]   ^ eoi[4:3]                    |   |   |    |   |
+//       | irq[5:3]   ^ eoi[4:3]                    |   |   |    |   |
 //       v            |                    slave0 SRAM |   |    |   |
 //   +-------------------+   slave1 SEC_CTRL -------    |   |    |   |
 //   | omi_intc (Phase5) |   slave2 ROM --------------- +---+   |   |
 //   +-------------------+   slave3 UART ---------------------+   |
 //        ^         ^        slave4 TIMER ----------------------- +---+
-//        |         |        slave5 INTC -------------------------- (also
-//   timer_irq   uart_irq                                feeds CPU-facing
-//                                                       path below)
+//        |         |        slave5 INTC -------------------------- (also feeds CPU irq[4:3])
+//   timer_irq   uart_irq   slave6 ERRLOG --------------------- (also feeds CPU irq[5])
 //
 // Address map (v0.3, see docs/ARCHITECTURE.md):
 //   0x0000_0000  SRAM, SRAM_DEPTH*4 bytes (default 32 KiB)   - app runs here
@@ -24,6 +23,7 @@
 //   0x1000_1000  UART, 4 KiB window                          - Phase 4 (+IRQ_EN)
 //   0x1000_2000  TIMER, 4 KiB window                         - Phase 4
 //   0x1000_3000  INTC, 4 KiB window                          - Phase 5
+//   0x1000_4000  ERRLOG, 4 KiB window                        - Phase 6 bus-error log
 //   0x2000_0000  ROM, ROM_DEPTH*4 bytes (default 16 KiB)    - Phase 4 boot
 //   everything else: DECERR from the interconnect
 //
@@ -32,16 +32,16 @@
 // entry 0x0.  ROM_INIT_FILE loads the ROM image ($readmemh model of mask
 // ROM contents).  SRAM_INIT_FILE remains as a direct-load alternative.
 //
-// Interrupts (Phase 5): the INTC (omi_intc_axi_lite) gates level sources
-// into the CPU: irq[3] = timer, irq[4] = UART RX.  CPU configuration:
-// ENABLE_IRQ=1, ENABLE_IRQ_TIMER=0 (the peripheral timer is the timer),
-// MASKED_IRQ=32'h7 (core-internal timer/ebreak/buserror sources are
-// permanently masked - ebreak/buserror while masked halts the core),
-// LATCHED_IRQ bits 3/4 = 0 (level-sensitive, matching the INTC outputs;
-// all other bits latched).  Handler entry is PROGADDR_IRQ = ROM+0x800
-// (handler code lives in ROM; see build_handler in
-// tools/make_demo_firmware.py).  The CPU starts with all IRQs masked;
-// firmware unmasks via maskirq after configuring the INTC.
+// Interrupts (Phase 5): the INTC gates level sources into the CPU:
+// irq[3] = timer, irq[4] = UART RX.  Bus errors (Phase 6) drive irq[5]
+// directly from omi_bus_err_mon, which snoops the CPU AXI port - the
+// PicoRV32 AXI adapter ignores BRESP/RRESP, so without the monitor an
+// SLVERR/DECERR response is invisible to the core.  CPU configuration:
+// ENABLE_IRQ=1, ENABLE_IRQ_TIMER=0, MASKED_IRQ=32'h7 (core-internal
+// timer/ebreak/buserror permanently masked), LATCHED_IRQ bits 3/4/5 = 0
+// (level-sensitive).  Handler entry is PROGADDR_IRQ = ROM+0x800.  The CPU
+// starts with all IRQs masked; firmware unmasks via maskirq after
+// configuring INTC/ERRLOG.
 //
 // Reset architecture (intentional, security-relevant, unchanged):
 //   * por_n_i / rst_n_i are async-assert inputs conditioned by 2-flop
@@ -53,11 +53,12 @@
 //
 // Core notes:
 //   * PicoRV32's picorv32_axi_adapter has no BRESP/RRESP inputs: bus
-//     errors (DECERR, locked-register SLVERR, ROM write SLVERR) are NOT
-//     visible to the core and do not trap on AXI errors (the core's
-//     internal buserror IRQ covers unaligned accesses only, and is masked
-//     here).  Firmware must verify security-relevant writes by reading
-//     them back (the demo does).
+//     errors do not trap the core by themselves.  Phase 6 adds the
+//     ERRLOG snoop monitor: error responses raise irq[5] and are latched
+//     for the handler (the demo's locked-register attack store is
+//     serviced this way).  The core's internal buserror IRQ covers
+//     unaligned accesses only, and is masked here.  Firmware should still
+//     readback-verify security-relevant writes (the demo does).
 //   * PCPI unused.  UART physical layer: uart_tx_data_o + 1-cycle
 //     uart_tx_valid_o strobe per byte; rx_data_i/rx_valid_i accept bytes
 //     from the matching receiver.  LOOPBACK=1 (default) feeds TX into
@@ -73,6 +74,7 @@ module omi_soc_top #(
     parameter [31:0]  UART_BASE  = 32'h1000_1000,
     parameter [31:0]  TIMER_BASE = 32'h1000_2000,
     parameter [31:0]  INTC_BASE  = 32'h1000_3000,
+    parameter [31:0]  ERRLOG_BASE = 32'h1000_4000,
     parameter [31:0]  ROM_BASE   = 32'h2000_0000,
     parameter [31:0]  PROGADDR_RESET = 32'h2000_0000,     // ROM entry (boot code)
     parameter [31:0]  PROGADDR_IRQ   = 32'h2000_0800,     // ROM+0x800 handler
@@ -116,7 +118,7 @@ module omi_soc_top #(
 
     localparam [31:0] SRAM_BYTES = SRAM_DEPTH * 4;
     localparam [31:0] ROM_BYTES  = ROM_DEPTH * 4;
-    localparam integer NUM_SLAVES = 6;
+    localparam integer NUM_SLAVES = 7;
 
     //---------------------------------------------------- reset synchronizers
     wire por_sync_n, rst_sync_n;
@@ -131,22 +133,23 @@ module omi_soc_top #(
     wire [31:0] cpu_wdata;
     wire [3:0]  cpu_wstrb;
     wire        cpu_bvalid, cpu_bready;
-    wire [1:0]  cpu_bresp_unused;      // adapter does not consume BRESP
+    wire [1:0]  cpu_bresp;             // to ERRLOG snoop (adapter ignores it)
     wire        cpu_arvalid, cpu_arready;
     wire [31:0] cpu_araddr;
     wire [2:0]  cpu_arprot;
     wire        cpu_rvalid, cpu_rready;
     wire [31:0] cpu_rdata;
-    wire [1:0]  cpu_rresp_unused;      // adapter does not consume RRESP
+    wire [1:0]  cpu_rresp;             // to ERRLOG snoop (adapter ignores it)
     wire        pcpi_valid_unused;
     wire [31:0] pcpi_insn_unused, pcpi_rs1_unused, pcpi_rs2_unused;
     wire [31:0] cpu_eoi;
     wire        trace_valid_unused;
     wire [35:0] trace_data_unused;
 
-    // interrupt sources into the CPU: bit3 = timer, bit4 = UART RX
+    // interrupt sources into the CPU: bit3 = timer, bit4 = UART RX, bit5 = bus error
     wire [1:0]  intc_irq_vec;
-    wire [31:0] cpu_irq = {27'b0, intc_irq_vec[1], intc_irq_vec[0], 3'b000};
+    wire        errmon_irq;
+    wire [31:0] cpu_irq = {26'b0, errmon_irq, intc_irq_vec[1], intc_irq_vec[0], 3'b000};
 
     picorv32_axi #(
         .ENABLE_MUL      (0),
@@ -154,7 +157,7 @@ module omi_soc_top #(
         .ENABLE_IRQ      (1),
         .ENABLE_IRQ_TIMER(0),
         .MASKED_IRQ      (32'h0000_0007),   // mask core-internal srcs 0,1,2
-        .LATCHED_IRQ     (32'hFFFF_FFE7),   // bits 3,4 level-sensitive (0xE7: bits0-2 latched, 3+4 level)
+        .LATCHED_IRQ     (32'hFFFF_FFC7),   // bits 3,4,5 level-sensitive (0xC7: bits0-2 latched, 3/4/5 level)
         .COMPRESSED_ISA  (0),
         .PROGADDR_RESET  (PROGADDR_RESET),
         .PROGADDR_IRQ    (PROGADDR_IRQ),
@@ -188,8 +191,8 @@ module omi_soc_top #(
 
     omi_axi_lite_interconnect #(
         .NUM_SLAVES(NUM_SLAVES),
-        .SLAVE_BASE({INTC_BASE, TIMER_BASE, UART_BASE, ROM_BASE, SEC_BASE, 32'h0000_0000}),
-        .SLAVE_SIZE({32'h0000_1000, 32'h0000_1000, 32'h0000_1000, ROM_BYTES,
+        .SLAVE_BASE({ERRLOG_BASE, INTC_BASE, TIMER_BASE, UART_BASE, ROM_BASE, SEC_BASE, 32'h0000_0000}),
+        .SLAVE_SIZE({32'h0000_1000, 32'h0000_1000, 32'h0000_1000, 32'h0000_1000, ROM_BYTES,
                      32'h0000_1000, SRAM_BYTES})
     ) u_bus (
         .clk(clk_i), .rst_n(rst_sync_n),
@@ -197,10 +200,10 @@ module omi_soc_top #(
         .m_awvalid(cpu_awvalid), .m_awready(cpu_awready),
         .m_wdata(cpu_wdata), .m_wstrb(cpu_wstrb),
         .m_wvalid(cpu_wvalid), .m_wready(cpu_wready),
-        .m_bresp(cpu_bresp_unused), .m_bvalid(cpu_bvalid), .m_bready(cpu_bready),
+        .m_bresp(cpu_bresp), .m_bvalid(cpu_bvalid), .m_bready(cpu_bready),
         .m_araddr(cpu_araddr), .m_arprot(cpu_arprot),
         .m_arvalid(cpu_arvalid), .m_arready(cpu_arready),
-        .m_rdata(cpu_rdata), .m_rresp(cpu_rresp_unused),
+        .m_rdata(cpu_rdata), .m_rresp(cpu_rresp),
         .m_rvalid(cpu_rvalid), .m_rready(cpu_rready),
         .s_awaddr(s_awaddr), .s_awprot(s_awprot), .s_awvalid(s_awvalid), .s_awready(s_awready),
         .s_wdata(s_wdata), .s_wstrb(s_wstrb), .s_wvalid(s_wvalid), .s_wready(s_wready),
@@ -313,6 +316,26 @@ module omi_soc_top #(
         .s_arvalid(s_arvalid[5]), .s_arready(s_arready[5]),
         .s_rdata(s_rdata[5*32 +: 32]), .s_rresp(s_rresp[5*2 +: 2]),
         .s_rvalid(s_rvalid[5]), .s_rready(s_rready[5])
+    );
+
+    //----------------------------------------------------- slave 6: ERRLOG
+    omi_bus_err_mon #(.BASE_ADDR(ERRLOG_BASE)) u_errmon (
+        .clk(clk_i), .rst_n(rst_sync_n),
+        .sn_awaddr(cpu_awaddr), .sn_awvalid(cpu_awvalid), .sn_awready(cpu_awready),
+        .sn_wdata(cpu_wdata), .sn_wvalid(cpu_wvalid), .sn_wready(cpu_wready),
+        .sn_bresp(cpu_bresp), .sn_bvalid(cpu_bvalid), .sn_bready(cpu_bready),
+        .sn_araddr(cpu_araddr), .sn_arvalid(cpu_arvalid), .sn_arready(cpu_arready),
+        .sn_rdata(cpu_rdata), .sn_rresp(cpu_rresp), .sn_rvalid(cpu_rvalid), .sn_rready(cpu_rready),
+        .irq_o(errmon_irq),
+        .s_awaddr(s_awaddr[6*32 +: 32]), .s_awprot(s_awprot[6*3 +: 3]),
+        .s_awvalid(s_awvalid[6]), .s_awready(s_awready[6]),
+        .s_wdata(s_wdata[6*32 +: 32]), .s_wstrb(s_wstrb[6*4 +: 4]),
+        .s_wvalid(s_wvalid[6]), .s_wready(s_wready[6]),
+        .s_bresp(s_bresp[6*2 +: 2]), .s_bvalid(s_bvalid[6]), .s_bready(s_bready[6]),
+        .s_araddr(s_araddr[6*32 +: 32]), .s_arprot(s_arprot[6*3 +: 3]),
+        .s_arvalid(s_arvalid[6]), .s_arready(s_arready[6]),
+        .s_rdata(s_rdata[6*32 +: 32]), .s_rresp(s_rresp[6*2 +: 2]),
+        .s_rvalid(s_rvalid[6]), .s_rready(s_rready[6])
     );
 
     assign sec_policy_o = {8'h00, media_policy_o, key_policy_o, boot_mode_o};

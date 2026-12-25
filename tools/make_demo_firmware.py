@@ -31,6 +31,7 @@ APP_ROM_OFF = 0x1000           # application image offset inside the ROM
 UART_BASE = 0x1000_1000
 TIMER_BASE = 0x1000_2000
 INTC_BASE = 0x1000_3000
+ERRLOG_BASE = 0x1000_4000
 HANDLER_ROM_OFF = 0x800        # IRQ handler offset inside the ROM
 SEC_BASE = 0x1000_0000
 
@@ -227,11 +228,20 @@ def build_app():
     a.sw(2, 9, 4)                                            # INTC ENABLE = timer|uart
     a.li(2, 1)
     a.sw(2, 9, 0)                                            # INTC CTRL global on
-    a.li(2, 0xFFFFFFE7)
+    a.li(2, 0xFFFFFFC7)   # unmask CPU bits 3,4,5 (timer, uart, bus-err)
     a.maskirq(0, 2)                                          # CPU unmask bits 3,4
     a.lw(8, 6, 0)                                            # drain stale loopback RX (e.g. 'M')
     a.li(2, 1)
     a.sw(2, 6, 16)                                           # UART CTRL irq_en=1
+    a.li(10, ERRLOG_BASE)                                    # x10 = ERRLOG
+    a.lw(8, 10, 0)                                           # drain sticky from the early attack
+    a.li(2, 1)
+    a.sw(2, 10, 16)                                          # ERRLOG CTRL irq_en=1
+    a.li(2, 0xFFFF_FFFF)
+    a.sw(2, 1, 4)                                            # deliberate locked POLICY write -> SLVERR -> IRQ5
+    a.label("irq_poll_e")
+    a.lw(8, 4, 32)
+    a.beq(8, 0, "irq_poll_e")                                # mb[8] = handler-written error status
     a.li(2, 80)
     a.sw(2, 7, 12)                                           # TIMER COMPARE=80 (re-arm)
     a.sw(0, 7, 8)                                            # TIMER COUNT=0
@@ -292,11 +302,24 @@ def build_handler():
     a.sw(5, 2, 24)                                           # mb[6] = timer status
     a.label("no_timer")
     a.andi(5, 1, 16)                                         # uart bit4?
-    a.beq(5, 0, "done")
+    a.beq(5, 0, "chk_err")
     a.li(2, UART_BASE)
     a.lw(5, 2, 0)                                            # DATA read consumes RX byte
     a.li(2, 0x0000_2000)
     a.sw(5, 2, 28)                                           # mb[7] = uart byte
+    a.label("chk_err")
+    a.andi(5, 1, 32)                                         # bus-error bit5?
+    a.beq(5, 0, "done")
+    a.li(2, ERRLOG_BASE)
+    a.lw(6, 2, 0)                                            # STATUS (clears sticky source)
+    a.lw(5, 2, 4)                                            # ADDR
+    a.li(2, 0x0000_2000)
+    a.sw(6, 2, 32)                                           # mb[8] = error status
+    a.sw(5, 2, 36)                                           # mb[9] = error addr
+    a.li(2, ERRLOG_BASE)
+    a.lw(5, 2, 8)                                            # DATA
+    a.li(2, 0x0000_2000)
+    a.sw(5, 2, 40)                                           # mb[10] = error data
     a.label("done")
     a.li(2, 0x0000_3000)
     for i, r in enumerate((3, 4, 5, 6, 7, 8, 9, 10, 11)):
@@ -371,7 +394,7 @@ def main():
     print(f"boot: {len(boot_words)} words; handler: {len(handler_words)} words; ROM image: {len(rom_words)} words")
     print("expected mailbox: [0]=0x2A5 [1]=0x7 [2]=0xDEADBEEF [3]=0x4F4D494F "
           "[4]=timer poll status [5]=0x4F ('O') [6]=0x3 (handler timer status) "
-          "[7]=0x55 ('U' via IRQ)")
+          "[7]=0x55 ('U' via IRQ) [8]=0xB [9]=0x10000004 [10]=0xFFFFFFFF (bus err)")
     print("expected UART TX stream: 'O' 'M' 'I' 'U' '\\n'")
 
 
