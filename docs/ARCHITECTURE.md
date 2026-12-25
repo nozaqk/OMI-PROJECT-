@@ -1,12 +1,13 @@
 # OMI SoC architecture
 
-OMI is a small RISC-V SoC built in three verified phases:
+OMI is a small RISC-V SoC built in verified phases:
 
 | Phase | Deliverable | Verification |
 |-------|-------------|--------------|
 | 1 | AXI4-Lite address decoder + 1-master/N-slave interconnect + SRAM slave | `tb/tb_addr_decoder.v` (17 checks), `tb/tb_axi_lite_interconnect.v` (58 checks) |
 | 2 | Lockable security register block (`omi_sec_ctrl`) | `tb/tb_sec_ctrl.v` (59 checks) |
-| 3 | Top level: PicoRV32 CPU + bus + security block, demo firmware | `tb/tb_soc_top.v` (13 end-to-end checks across cold/warm/POR boots) |
+| 3 | Top level: PicoRV32 CPU + bus + security block, demo firmware | `tb/tb_soc_top.v` (end-to-end, see Phase 4 row) |
+| 4 | Boot ROM slave + UART + timer; top level grown to 5 slaves, ROM boot flow | `tb/tb_phase4_peripherals.v` (41 checks), `tb/tb_soc_top.v` (18 end-to-end checks across cold/warm/POR boots) |
 
 ## Why AXI4-Lite (not full AXI4)
 
@@ -34,13 +35,45 @@ the same slave ports — the slaves already speak a clean channel protocol.
 - Slaves must accept AW and W independently (standard AXI-Lite practice);
   both OMI slaves do, and the Phase 2 TB tests W-before-AW directly.
 
-## Address map (v0.1)
+## Address map (v0.2)
 
 | Address | Size | Slave |
 |---------|------|-------|
 | `0x0000_0000` | `SRAM_DEPTH*4` (default 32 KiB) | SRAM (execute + data) |
 | `0x1000_0000` | 4 KiB window | SEC_CTRL (regs at `0x00..0x17`) |
+| `0x1000_1000` | 4 KiB window | UART (byte interface, §Phase 4 peripherals) |
+| `0x1000_2000` | 4 KiB window | TIMER (one-shot counter) |
+| `0x2000_0000` | `ROM_DEPTH*4` (default 16 KiB) | Boot ROM (read-only; writes → SLVERR) |
 | anything else | — | DECERR |
+
+### Boot flow (Phase 4)
+
+The core resets at `PROGADDR_RESET = 0x2000_0000` (ROM base), not at SRAM.
+Boot code (11 instructions) copies the application image from
+`ROM+0x1000` to SRAM `0x0` and jumps there with `jalr`. The application
+then runs the Phase 2/3 sequence (program + lock SEC_CTRL, attack itself,
+readback-verify into the SRAM mailbox) plus UART and timer exercises, and
+signals completion with the mailbox magic word. ROM contents are supplied
+via `$readmemh` (`ROM_INIT_FILE`) in simulation — the stand-in for mask
+programming; `tools/make_demo_firmware.py` generates both images.
+
+### Phase 4 peripherals
+
+- **UART** (`omi_uart_axi_lite`): `DATA` (W=TX byte when ready else
+  SLVERR, R=RX byte when valid else SLVERR), `STATUS` (TX_READY |
+  RX_VALID | OVERRUN), `BAUD_DIV`, `VERSION`. FIFO-less: TX_READY low for
+  `TX_BUSY_CYCLES` per byte; a downstream bit-level transmitter consumes
+  `uart_tx_data_o`/`uart_tx_valid_o`. `LOOPBACK=1` strap (top-level
+  default) feeds TX into RX for bring-up self-test.
+- **Timer** (`omi_timer_axi_lite`): `CTRL` (ENABLE, IRQ_EN), `STATUS`
+  (EXPIRED, IRQ_PENDING; read returns flags then clears EXPIRED),
+  `COUNT`, `COMPARE`, `PRESCALE`, `VERSION`. One-shot: COUNT increments
+  per tick (every PRESCALE+1 cycles) and halts at COMPARE with EXPIRED
+  set. Reading STATUS does **not** restart it — re-arm by writing COMPARE
+  or COUNT (a still-enabled timer at COUNT==COMPARE would otherwise
+  re-expire one cycle after every read-clear; the peripheral TB caught
+  exactly this during development). `timer_irq_o` is exported but not yet
+  wired to the CPU IRQ input (Phase 5); firmware polls STATUS.
 
 Decoder windows must be power-of-two sized and base-aligned to their size;
 windows must not overlap (checked in the decoder TB).
@@ -86,7 +119,8 @@ The block is a policy store for the root of trust. Intended boot flow:
 
 - Core: vendored PicoRV32 (`third_party/picorv32/`, ISC), used via its
   AXI4-Lite wrapper `picorv32_axi`. Plain RV32I: no MUL/DIV, no compressed
-  ISA, no interrupts in v0.1 (all tied off in `omi_soc_top`).
+  ISA, core IRQ disabled (all tied off in `omi_soc_top`; `timer_irq_o`
+  is exported for the Phase 5 interrupt controller).
 - **The PicoRV32 AXI adapter does not consume BRESP/RRESP.** Bus errors
   therefore do not trap the core; a store to a locked register or to an
   unmapped address silently "succeeds" from the core's point of view.
@@ -94,7 +128,8 @@ The block is a policy store for the root of trust. Intended boot flow:
   demo firmware in `tb/firmware/` does exactly this, and the SoC TB
   checks the readbacks. (Fixing this properly means an adapter that
   converts SLVERR/DECERR into a trap; listed under Next steps.)
-- Stack pointer initializes to the top of SRAM; reset vector is `0x0`.
+- Stack pointer initializes to the top of SRAM; reset vector is the ROM
+  base (`PROGADDR_RESET`, default `0x2000_0000`).
 
 ## Known limitations / honest scope
 
@@ -104,21 +139,24 @@ The block is a policy store for the root of trust. Intended boot flow:
 - SRAM model uses combinational (async) reads → maps to distributed RAM
   or registers in synthesis. A block-RAM version registers the read data
   and adds one R-channel cycle; the slave FSM shape stays the same.
-- `SRAM_INIT_FILE` `$readmemh` is a simulation/FPGA bring-up convenience.
-  Production boot needs a mask ROM/OTP boot block in front of the CPU;
-  the bus contract for that ROM is the same slave interface.
-- No interrupt controller, timer, UART, GPIO, or DMA yet — those are
-  additional slaves on the same interconnect (Phase 4 candidates).
+- ROM/SRAM contents are loaded with `$readmemh` (`ROM_INIT_FILE` /
+  `SRAM_INIT_FILE`) — the simulation stand-in for mask ROM / FPGA init.
+  The bus contract is the production one; only the content source differs.
+- UART is a register/byte interface (downstream bit-level TX/RX not yet
+  implemented); timer IRQ is exported but not yet connected to the CPU;
+  no GPIO or DMA yet — additional slaves on the same interconnect.
 - Simulation-verified with Icarus Verilog (`-g2012`); Yosys frontend
   elaboration is clean (no latches). No timing sign-off, CDC, or formal
   protocol proofs are claimed.
 
-## Next steps (suggested Phase 4+)
+## Next steps (suggested Phase 5+)
 
-1. Mask-ROM boot block + ROM slave; move demo firmware flow into ROM.
-2. Error-aware CPU adapter: turn DECERR/SLVERR into a core trap, or add a
+1. Error-aware CPU adapter: turn DECERR/SLVERR into a core trap, or add a
    bus-error status register the firmware polls after security writes.
-3. UART/GPIO/timer slaves + a simple interrupt controller (PicoRV32 IRQ).
+2. Interrupt controller + PicoRV32 IRQ enable: wire `timer_irq_o` (and a
+   UART RX interrupt) into the CPU with a handler in ROM/SRAM.
+3. Bit-level UART TX/RX (16x oversampling serial) behind the Phase 4
+   byte interface; GPIO slave.
 4. AXI protocol formal checks (SVA) or a cocotb randomized bus test.
 5. Block-RAM SRAM variant and a synthesis/timing pass with a full
    Yosys/ABC or vendor flow.
