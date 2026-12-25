@@ -4,6 +4,7 @@
 #   make sim-ic      Phase 1: bus interconnect + SRAM integration test
 #   make sim-sec     Phase 2: security register block test
 #   make sim-periph  Phase 4: ROM + UART + timer peripheral tests
+#   make sim-intc    Phase 5: interrupt controller unit test
 #   make sim-soc     Phase 3+4: full SoC (ROM boots app on PicoRV32)
 #   make all         run everything
 #   make firmware    regenerate tb/firmware/{soc_demo,boot_rom}.hex
@@ -23,9 +24,10 @@ P1_RTL   := rtl/phase1/omi_addr_decoder.v rtl/phase1/omi_axi_lite_interconnect.v
 P2_RTL   := rtl/phase2/omi_sec_ctrl.v
 P4_RTL   := rtl/phase4/omi_rom_axi_lite.v rtl/phase4/omi_uart_axi_lite.v \
             rtl/phase4/omi_timer_axi_lite.v
+P5_RTL   := rtl/phase5/omi_intc_axi_lite.v
 P3_RTL   := rtl/phase3/omi_soc_top.v third_party/picorv32/picorv32.v
 
-all: sim-dec sim-ic sim-sec sim-periph sim-soc
+all: sim-dec sim-ic sim-sec sim-periph sim-intc sim-soc
 
 $(BUILD):
 	mkdir -p $(BUILD)
@@ -55,9 +57,15 @@ sim-periph: $(BUILD)
 	$(VVP) $(BUILD)/tb_phase4_peripherals.vvp | tee $(BUILD)/periph.log
 	@grep -q "TEST PASSED" $(BUILD)/periph.log
 
+sim-intc: $(BUILD)
+	$(IVERILOG) $(FLAGS) -o $(BUILD)/tb_intc.vvp \
+		$(P5_RTL) tb/tb_intc.v
+	$(VVP) $(BUILD)/tb_intc.vvp | tee $(BUILD)/intc.log
+	@grep -q "TEST PASSED" $(BUILD)/intc.log
+
 sim-soc: firmware $(BUILD)
 	$(IVERILOG) $(FLAGS) -o $(BUILD)/tb_soc_top.vvp \
-		$(P1_RTL) $(P2_RTL) $(P4_RTL) $(P3_RTL) tb/tb_soc_top.v
+		$(P1_RTL) $(P2_RTL) $(P4_RTL) $(P5_RTL) $(P3_RTL) tb/tb_soc_top.v
 	$(VVP) $(BUILD)/tb_soc_top.vvp | tee $(BUILD)/soc.log
 	@grep -q "TEST PASSED" $(BUILD)/soc.log
 
@@ -67,4 +75,4 @@ firmware:
 clean:
 	rm -rf $(BUILD)
 
-.PHONY: all sim-dec sim-ic sim-sec sim-periph sim-soc firmware clean
+.PHONY: all sim-dec sim-ic sim-sec sim-periph sim-intc sim-soc firmware clean
