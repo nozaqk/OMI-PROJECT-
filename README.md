@@ -1,1 +1,75 @@
 # OMI-PROJECT-
+
+OMI is a small RISC-V SoC built one verified module at a time:
+
+- **Phase 1 — System bus:** AXI4-Lite address decoder + 1-master/N-slave
+  interconnect with read/write support and DECERR handling, plus an SRAM
+  slave. Self-checking testbenches included.
+- **Phase 2 — Security block:** lockable configuration registers
+  (`omi_sec_ctrl`) that freeze policy once the LOCK bit is set — the
+  root-of-trust policy store. Lock survives warm reset; only power-on
+  reset clears it.
+- **Phase 3 — Top level:** PicoRV32 (open-source RV32I) CPU instantiated
+  with the bus and security block, booting demo firmware that programs
+  and locks the security policy, then proves by readback that its own
+  post-lock overwrite attempt was rejected.
+- **Phase 4 — Boot ROM + peripherals:** mask-ROM slave (core resets into
+  ROM; boot code copies the app image to SRAM and jumps to it), a UART
+  (byte interface with loopback self-test strap), and a one-shot timer.
+  Top level grows to 5 bus slaves; firmware exercises all of them.
+
+Design rationale, address map, and limitations: see
+[`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
+
+## Quick start
+
+```sh
+make all          # all four self-checking simulations (Icarus Verilog)
+make sim-dec      # Phase 1 decoder only
+make sim-ic       # Phase 1 interconnect + SRAM
+make sim-sec      # Phase 2 security block
+make sim-periph   # Phase 4 ROM/UART/timer peripherals
+make sim-soc      # Phase 3+4 full SoC: ROM boot + lock + UART/timer + resets
+```
+
+Requires `iverilog`/`vvp` on PATH (run from the repo root). Each test
+prints `TEST PASSED` / `TEST FAILED` and the make target fails if the
+pass marker is missing.
+
+## Layout
+
+```
+rtl/phase1/  omi_addr_decoder.v            combinational window decoder
+             omi_axi_lite_interconnect.v   1-master/N-slave AXI-Lite bus
+             omi_sram_axi_lite.v           SRAM slave (boot image store)
+rtl/phase2/  omi_sec_ctrl.v                lockable security registers
+rtl/phase3/  omi_soc_top.v                 CPU + bus + security top level
+rtl/phase4/  omi_rom_axi_lite.v            boot ROM slave (read-only)
+             omi_uart_axi_lite.v           UART register/byte interface
+             omi_timer_axi_lite.v          one-shot timer
+third_party/picorv32/                      vendored PicoRV32 core (ISC)
+tb/          tb_addr_decoder.v  tb_axi_lite_interconnect.v
+             tb_sec_ctrl.v     tb_phase4_peripherals.v  tb_soc_top.v
+             firmware/         demo firmware (.hex + generated .s listing)
+tools/       make_demo_firmware.py         tiny RV32I assembler for the demo
+docs/        ARCHITECTURE.md
+```
+
+## Address map (v0.1)
+
+| Address | Peripheral |
+|---------|------------|
+| `0x0000_0000` | SRAM (default 32 KiB), application runs here |
+| `0x1000_0000` | SEC_CTRL security register block |
+| `0x1000_1000` | UART |
+| `0x1000_2000` | TIMER |
+| `0x2000_0000` | Boot ROM (reset vector here; boot code copies app to SRAM) |
+| other | DECERR |
+
+## Status
+
+All phases simulate green (Icarus Verilog, `-g2012`). Known limits
+(single outstanding transaction, PicoRV32 adapter ignores bus error
+responses so firmware must readback-verify, CPU IRQ not yet wired to
+the timer) are documented in `docs/ARCHITECTURE.md` along with
+suggested Phase 5 work.
