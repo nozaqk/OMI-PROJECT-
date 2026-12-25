@@ -1,0 +1,194 @@
+//============================================================================
+// omi_sram_axi_lite.v
+//----------------------------------------------------------------------------
+// OMI SoC - Phase 1: AXI4-Lite SRAM slave (system memory / boot image store)
+//
+// Behavioural/verifiable model of the OMI internal SRAM:
+//   * DEPTH 32-bit words at BASE_ADDR (byte address), power-of-two DEPTH.
+//   * AW and W accepted independently, in any order (the interconnect
+//     forwards AW first, but this slave does not rely on that).
+//   * Byte strobes honoured on writes; reads return the full word.
+//   * Misaligned addresses and offsets beyond DEPTH return SLVERR and
+//     perform no access (the interconnect has already range-checked the
+//     window, this is defence in depth for a misconfigured map).
+//   * INIT_FILE (optional, simulation / FPGA bitstream init): $readmemh
+//     image loaded at time 0.  Empty string = zero-filled memory.
+//
+// Synthesis note: the read path is combinational (async-read array), which
+// maps to distributed RAM.  For a block-RAM implementation, register the
+// read data and add one cycle of R-channel latency - the AXI-Lite wrapper
+// (independent read/write FSMs below) stays exactly the same.
+//
+// AXI-Lite response encodings: OKAY=2'b00, SLVERR=2'b10, DECERR=2'b11.
+//============================================================================
+`timescale 1ns/1ps
+
+module omi_sram_axi_lite #(
+    parameter integer ADDR_W    = 32,
+    parameter integer DATA_W    = 32,
+    parameter integer DEPTH     = 4096,             // words (power of two)
+    parameter [ADDR_W-1:0] BASE_ADDR = 32'h0000_0000,
+    parameter INIT_FILE = ""
+) (
+    input  wire clk,
+    input  wire rst_n,
+
+    input  wire [ADDR_W-1:0]   s_awaddr,
+    input  wire [2:0]          s_awprot,
+    input  wire                s_awvalid,
+    output wire                s_awready,
+    input  wire [DATA_W-1:0]   s_wdata,
+    input  wire [DATA_W/8-1:0] s_wstrb,
+    input  wire                s_wvalid,
+    output wire                s_wready,
+    output wire [1:0]          s_bresp,
+    output wire                s_bvalid,
+    input  wire                s_bready,
+
+    input  wire [ADDR_W-1:0]   s_araddr,
+    input  wire [2:0]          s_arprot,
+    input  wire                s_arvalid,
+    output wire                s_arready,
+    output wire [DATA_W-1:0]   s_rdata,
+    output wire [1:0]          s_rresp,
+    output wire                s_rvalid,
+    input  wire                s_rready
+);
+
+    localparam [1:0] RESP_OKAY   = 2'b00;
+    localparam [1:0] RESP_SLVERR = 2'b10;
+    localparam integer IDX_W = $clog2(DEPTH);
+    localparam integer OFF_W = $clog2(DEPTH*4);   // byte-offset width
+
+    reg [DATA_W-1:0] mem [0:DEPTH-1];
+
+    integer init_i;
+    initial begin
+        for (init_i = 0; init_i < DEPTH; init_i = init_i + 1)
+            mem[init_i] = {DATA_W{1'b0}};
+        if (INIT_FILE != "")
+            $readmemh(INIT_FILE, mem);
+    end
+
+    // ------------------------------------------------------------ helpers
+    function [1:0] range_resp;
+        input [ADDR_W-1:0] addr;
+        reg [ADDR_W-1:0] off;
+        begin
+            off = addr - BASE_ADDR;
+            if ((addr[1:0] != 2'b00) || (off >= DEPTH*4))
+                range_resp = RESP_SLVERR;
+            else
+                range_resp = RESP_OKAY;
+        end
+    endfunction
+
+    function [IDX_W-1:0] word_idx;
+        input [ADDR_W-1:0] addr;
+        reg [ADDR_W-1:0] off;
+        begin
+            off      = addr - BASE_ADDR;
+            word_idx = off[OFF_W-1:2];
+        end
+    endfunction
+
+    // --------------------------------------------------------- write chan
+    localparam [1:0] W_COLLECT = 2'd0, W_RESP = 2'd1;
+    reg [1:0]        w_state_q;
+    reg              aw_done_q, w_done_q;
+    reg [ADDR_W-1:0] wr_addr_q;
+    reg [DATA_W-1:0] wr_data_q;
+    reg [DATA_W/8-1:0] wr_strb_q;
+    reg [1:0]        wr_resp_q;
+
+    assign s_awready = (w_state_q == W_COLLECT) && !aw_done_q;
+    assign s_wready  = (w_state_q == W_COLLECT) && !w_done_q;
+    wire aw_accept = s_awvalid && s_awready;
+    wire w_accept  = s_wvalid  && s_wready;
+    wire wr_commit = (w_state_q == W_COLLECT) &&
+                     (aw_done_q || aw_accept) && (w_done_q || w_accept);
+
+    // The write data/address that will be committed this cycle: prefer the
+    // just-accepted values over the latched ones (the other channel may
+    // have been latched cycles earlier).
+    wire [ADDR_W-1:0]    commit_addr = aw_accept ? s_awaddr : wr_addr_q;
+    wire [DATA_W-1:0]    commit_data = w_accept  ? s_wdata  : wr_data_q;
+    wire [DATA_W/8-1:0]  commit_strb = w_accept  ? s_wstrb  : wr_strb_q;
+    wire [1:0]           commit_resp = range_resp(commit_addr);
+
+    integer k;
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            w_state_q <= W_COLLECT;
+            aw_done_q <= 1'b0;
+            w_done_q  <= 1'b0;
+            wr_addr_q <= {ADDR_W{1'b0}};
+            wr_data_q <= {DATA_W{1'b0}};
+            wr_strb_q <= {(DATA_W/8){1'b0}};
+            wr_resp_q <= RESP_OKAY;
+        end else begin
+            case (w_state_q)
+                W_COLLECT: begin
+                    if (aw_accept) begin
+                        wr_addr_q <= s_awaddr;
+                        aw_done_q <= 1'b1;
+                    end
+                    if (w_accept) begin
+                        wr_data_q <= s_wdata;
+                        wr_strb_q <= s_wstrb;
+                        w_done_q  <= 1'b1;
+                    end
+                    if (wr_commit) begin
+                        if (commit_resp == RESP_OKAY) begin
+                            for (k = 0; k < DATA_W/8; k = k + 1)
+                                if (commit_strb[k])
+                                    mem[word_idx(commit_addr)][k*8 +: 8]
+                                        <= commit_data[k*8 +: 8];
+                        end
+                        wr_resp_q <= commit_resp;
+                        w_state_q <= W_RESP;
+                    end
+                end
+                W_RESP: if (s_bvalid && s_bready) begin
+                    w_state_q <= W_COLLECT;
+                    aw_done_q <= 1'b0;
+                    w_done_q  <= 1'b0;
+                end
+                default: w_state_q <= W_COLLECT;
+            endcase
+        end
+    end
+    assign s_bvalid = (w_state_q == W_RESP);
+    assign s_bresp  = wr_resp_q;
+
+    // ---------------------------------------------------------- read chan
+    localparam [0:0] R_IDLE = 1'd0, R_RESP = 1'd1;
+    reg              r_state_q;
+    reg [ADDR_W-1:0] rd_addr_q;
+
+    assign s_arready = (r_state_q == R_IDLE);
+    wire ar_accept = s_arvalid && s_arready;
+    wire [1:0] rd_resp = range_resp(rd_addr_q);
+
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            r_state_q <= R_IDLE;
+            rd_addr_q <= {ADDR_W{1'b0}};
+        end else begin
+            case (r_state_q)
+                R_IDLE: if (ar_accept) begin
+                    rd_addr_q <= s_araddr;
+                    r_state_q <= R_RESP;
+                end
+                R_RESP: if (s_rvalid && s_rready)
+                    r_state_q <= R_IDLE;
+                default: r_state_q <= R_IDLE;
+            endcase
+        end
+    end
+    assign s_rvalid = (r_state_q == R_RESP);
+    assign s_rresp  = rd_resp;
+    assign s_rdata  = (rd_resp == RESP_OKAY) ? mem[word_idx(rd_addr_q)]
+                                             : {DATA_W{1'b0}};
+
+endmodule
