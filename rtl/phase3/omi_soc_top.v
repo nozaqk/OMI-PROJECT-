@@ -2,7 +2,8 @@
 // omi_soc_top.v
 //----------------------------------------------------------------------------
 // OMI SoC - Phase 3 top level, extended in Phase 4 (ROM boot, UART, timer)
-// Phase 5 (interrupt controller + CPU IRQ path) and Phase 6 (bus-error monitor)
+// Phase 5 (interrupt controller + CPU IRQ path), Phase 6 (bus-error monitor)
+// and Phase 7 (bit-level serial UART engines)
 //
 //   +-------------------+      AXI4-Lite       +----------------------+
 //   | PicoRV32 (RV32I)  | -------------------> | omi_axi_lite_        |
@@ -59,11 +60,14 @@
 //     serviced this way).  The core's internal buserror IRQ covers
 //     unaligned accesses only, and is masked here.  Firmware should still
 //     readback-verify security-relevant writes (the demo does).
-//   * PCPI unused.  UART physical layer: uart_tx_data_o + 1-cycle
-//     uart_tx_valid_o strobe per byte; rx_data_i/rx_valid_i accept bytes
-//     from the matching receiver.  LOOPBACK=1 (default) feeds TX into
-//     RX for bring-up self-test (which is also what generates the demo's
-//     UART interrupt).
+//   * PCPI unused.  UART physical layer (Phase 7): omi_uart_tx/rx serial
+//     engines sit between the byte-level UART and the pins
+//     (uart_serial_tx_o / uart_serial_rx_i, 8N1 at clk/(16*BAUD_DIV)).
+//     TX busy from the serial engine governs STATUS.TX_READY
+//     (UART_TX_BUSY_CYCLES=0); the byte loopback strap (UART_LOOPBACK,
+//     default 0) is now redundant - simulation loopback is external
+//     wire TX->RX, as on a board with a loopback plug.  The byte-level
+//     uart_tx_data_o/uart_tx_valid_o strobes remain as observability taps.
 //============================================================================
 `timescale 1ns/1ps
 
@@ -80,8 +84,8 @@ module omi_soc_top #(
     parameter [31:0]  PROGADDR_IRQ   = 32'h2000_0800,     // ROM+0x800 handler
     parameter         ROM_INIT_FILE  = "",
     parameter         SRAM_INIT_FILE = "",                // legacy direct-load
-    parameter integer UART_LOOPBACK  = 1,
-    parameter integer UART_TX_BUSY_CYCLES = 32
+    parameter integer UART_LOOPBACK  = 0,   // byte-level strap; serial loopback is external wiring
+    parameter integer UART_TX_BUSY_CYCLES = 0   // 0 = serial TX engine governs TX_READY
 ) (
     input  wire        clk_i,
     input  wire        por_n_i,        // true power-on reset (async assert)
@@ -102,10 +106,10 @@ module omi_soc_top #(
     output wire [31:0] sec_policy_o,
 
     // UART byte interface
-    output wire [7:0]  uart_tx_data_o,
-    output wire        uart_tx_valid_o,
-    input  wire [7:0]  uart_rx_data_i,
-    input  wire        uart_rx_valid_i,
+    output wire [7:0]  uart_tx_data_o,      // byte-level tap (debug)
+    output wire        uart_tx_valid_o,     // byte-level tap (debug)
+    output wire        uart_serial_tx_o,    // Phase 7 serial TX pin
+    input  wire        uart_serial_rx_i,    // Phase 7 serial RX pin
     output wire        uart_irq_o,
 
     // timer / interrupt controller observability
@@ -265,13 +269,19 @@ module omi_soc_top #(
 
     //-------------------------------------------------------------- slave 3: UART
     wire uart_irq_int;
+    wire        ser_tx_busy;
+    wire [31:0] uart_baud_div;
+    wire [7:0]  ser_rx_data;
+    wire        ser_rx_valid;
+    wire        ser_frame_err_unused;
     omi_uart_axi_lite #(
         .BASE_ADDR(UART_BASE), .LOOPBACK(UART_LOOPBACK),
         .TX_BUSY_CYCLES(UART_TX_BUSY_CYCLES)
     ) u_uart (
         .clk(clk_i), .rst_n(rst_sync_n),
         .uart_tx_data_o(uart_tx_data_o), .uart_tx_valid_o(uart_tx_valid_o),
-        .rx_data_i(uart_rx_data_i), .rx_valid_i(uart_rx_valid_i),
+        .tx_busy_i(ser_tx_busy), .baud_div_o(uart_baud_div),
+        .rx_data_i(ser_rx_data), .rx_valid_i(ser_rx_valid),
         .uart_irq_o(uart_irq_int),
         .s_awaddr(s_awaddr[3*32 +: 32]), .s_awprot(s_awprot[3*3 +: 3]),
         .s_awvalid(s_awvalid[3]), .s_awready(s_awready[3]),
@@ -284,6 +294,19 @@ module omi_soc_top #(
         .s_rvalid(s_rvalid[3]), .s_rready(s_rready[3])
     );
     assign uart_irq_o = uart_irq_int;
+
+    // Phase 7 serial engines between the byte UART and the pins.
+    omi_uart_tx u_uart_ser_tx (
+        .clk(clk_i), .rst_n(rst_sync_n), .baud_div_i(uart_baud_div),
+        .tx_byte_i(uart_tx_data_o), .tx_valid_i(uart_tx_valid_o),
+        .serial_o(uart_serial_tx_o), .tx_busy_o(ser_tx_busy), .tx_done_o()
+    );
+    omi_uart_rx u_uart_ser_rx (
+        .clk(clk_i), .rst_n(rst_sync_n), .baud_div_i(uart_baud_div),
+        .serial_i(uart_serial_rx_i),
+        .rx_data_o(ser_rx_data), .rx_valid_o(ser_rx_valid),
+        .framing_err_o(ser_frame_err_unused)
+    );
 
     //------------------------------------------------------------- slave 4: TIMER
     omi_timer_axi_lite #(.BASE_ADDR(TIMER_BASE)) u_timer (

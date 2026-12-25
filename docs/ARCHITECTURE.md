@@ -10,6 +10,7 @@ OMI is a small RISC-V SoC built in verified phases:
 | 4 | Boot ROM slave + UART + timer; top level grown to 5 slaves, ROM boot flow | `tb/tb_phase4_peripherals.v` (41 checks), `tb/tb_soc_top.v` (18 end-to-end checks across cold/warm/POR boots) |
 | 5 | Interrupt controller (INTC) + PicoRV32 IRQ path; handler in ROM | `tb/tb_intc.v` (25 checks), `tb/tb_soc_top.v` (21 end-to-end checks across cold/warm/POR boots) |
 | 6 | Bus error monitor (ERRLOG snoop) → CPU IRQ bit 5 | `tb/tb_bus_err_mon.v` (26 checks), `tb/tb_soc_top.v` (21 end-to-end checks; deliberate locked write serviced via IRQ) |
+| 7 | Bit-level UART TX/RX (8N1, 16x oversampling) behind the byte interface | `tb/tb_uart_serial.v` (28 checks), `tb/tb_soc_top.v` (21 checks; SERIAL loopback TX->RX) |
 
 ## Why AXI4-Lite (not full AXI4)
 
@@ -63,12 +64,19 @@ programming; `tools/make_demo_firmware.py` generates both images.
 
 ### Phase 4 peripherals
 
-- **UART** (`omi_uart_axi_lite`): `DATA` (W=TX byte when ready else
-  SLVERR, R=RX byte when valid else SLVERR), `STATUS` (TX_READY |
-  RX_VALID | OVERRUN), `BAUD_DIV`, `VERSION`. FIFO-less: TX_READY low for
-  `TX_BUSY_CYCLES` per byte; a downstream bit-level transmitter consumes
-  `uart_tx_data_o`/`uart_tx_valid_o`. `LOOPBACK=1` strap (top-level
-  default) feeds TX into RX for bring-up self-test.
+- **UART** (`omi_uart_axi_lite` + Phase 7 serial engines): `DATA`
+  (W=TX byte when ready else SLVERR, R=RX byte when valid else SLVERR),
+  `STATUS` (TX_READY | RX_VALID | OVERRUN | IRQ_PENDING), `BAUD_DIV`,
+  `VERSION`, `CTRL.IRQ_EN`. FIFO-less. Phase 7 (`omi_uart_tx` /
+  `omi_uart_rx` in `rtl/phase7/`): real 8N1 serial at
+  `clk/(16*BAUD_DIV)` on the `uart_serial_tx_o`/`uart_serial_rx_i` pins;
+  RX uses a 2-flop synchronizer, start-bit glitch rejection at mid-bit,
+  mid-bit data sampling, and framing-error detection. The serial TX
+  `tx_busy` feeds the byte UART's `tx_busy_i`, so TX_READY reflects the
+  wire; standalone byte-UART use (Phase 4 TB) ties it low and models
+  busy time with `TX_BUSY_CYCLES`. The old internal `LOOPBACK` byte strap
+  remains available but defaults off at top level - loopback is now
+  external serial wiring (the SoC TB connects TX pin to RX pin).
 - **ERRLOG** (`omi_bus_err_mon`, Phase 6): snoops the CPU AXI master
   port; on BRESP/RRESP != OKAY it latches {addr, data, resp, is_write},
   increments a count, and asserts CPU `irq[5]` (level, while ERR_STATUS
@@ -175,18 +183,17 @@ The block is a policy store for the root of trust. Intended boot flow:
 - ROM/SRAM contents are loaded with `$readmemh` (`ROM_INIT_FILE` /
   `SRAM_INIT_FILE`) — the simulation stand-in for mask ROM / FPGA init.
   The bus contract is the production one; only the content source differs.
-- UART is a register/byte interface (downstream bit-level TX/RX not yet
-  implemented); no GPIO or DMA yet — additional slaves on the same
-  interconnect. INTC has no priorities (handler checks q1 bits in fixed
-  order) and EOI is diagnostic only.
+- No GPIO or DMA yet — additional slaves on the same interconnect. INTC
+  has no priorities (handler checks q1 bits in fixed order) and EOI is
+  diagnostic only. Serial RX framing errors are pulsed out of
+  `omi_uart_rx` but not yet recorded in a UART status register.
 - Simulation-verified with Icarus Verilog (`-g2012`); Yosys frontend
   elaboration is clean (no latches). No timing sign-off, CDC, or formal
   protocol proofs are claimed.
 
-## Next steps (suggested Phase 7+)
+## Next steps (suggested Phase 8+)
 
-1. Bit-level UART TX/RX (16x oversampling serial) behind the Phase 4
-   byte interface; GPIO slave.
+1. GPIO slave (simple register-mapped pins + optional IRQ into INTC).
 2. Precise bus-error handling: replace/extend the PicoRV32 AXI adapter
    so an erroring load's result is suppressed and the faulting PC is
    exact (today irq[5] is a deferred, latest-wins notification).

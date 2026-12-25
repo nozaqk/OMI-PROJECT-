@@ -189,7 +189,9 @@ def build_app():
     a.sw(3, 4, 8)                                            # mb[2] hash_lo
 
     a.li(6, UART_BASE)                                       # x6 = UART
-    # send 'O', wait TX ready, read back looped byte -> mb[5]
+    a.li(2, 1)
+    a.sw(2, 6, 8)                                            # BAUD_DIV=1 (16x tick = 1 clk; Phase 7 serial)
+    # send 'O', wait TX ready, wait RX valid (serial loopback), read byte -> mb[5]
     a.li(2, 0x4F)                                            # 'O'
     a.label("uart_poll_o1")
     a.lw(8, 6, 4)
@@ -200,7 +202,11 @@ def build_app():
     a.lw(8, 6, 4)
     a.andi(8, 8, 1)
     a.beq(8, 0, "uart_poll_o2")
-    a.lw(3, 6, 0)                                            # DATA read (loopback)
+    a.label("uart_poll_rx")
+    a.lw(8, 6, 4)
+    a.andi(8, 8, 2)                                          # RX_VALID (serial byte received)
+    a.beq(8, 0, "uart_poll_rx")
+    a.lw(3, 6, 0)                                            # DATA read (serial loopback)
     a.sw(3, 4, 20)                                           # mb[5] = uart_rx
 
     for ch, name in ((0x4D, "m"), (0x49, "i")):              # 'M', 'I' (no readback)

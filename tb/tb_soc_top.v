@@ -9,7 +9,8 @@
 //   3. attacks its own config (store 0xFFFFFFFF to SEC_POLICY - rejected)
 //   4. reads everything back into the SRAM mailbox @0x2000
 //      [0]=policy [1]=sec_ctrl [2]=hash_lo [4]=timer_status [5]=uart_loopback
-//   5. UART: sends 'O' (reads back its loopback), 'M', 'I' (polled TX_READY)
+//   5. UART: sends 'O' (reads back its SERIAL loopback byte), 'M', 'I'
+//      (polled TX_READY from the serial engine; BAUD_DIV=1)
 //   6. TIMER: one-shot compare=120 expiry, polled via STATUS
 //   7. IRQ test: INTC enables timer+UART sources, CPU unmasks bits 3/4,
 //      timer re-armed (handler clears it, mb[6]) and a loopback 'U'
@@ -57,6 +58,7 @@ module tb_soc_top;
     wire [31:0] sec_policy_o;
     wire [7:0]  uart_tx_data_o;
     wire        uart_tx_valid_o;
+    wire        uart_serial_loop;   // TB external serial loopback TX->RX
     wire        timer_irq_o, timer_expired_o, uart_irq_o;
     wire [1:0]  intc_pending_o;
 
@@ -71,7 +73,7 @@ module tb_soc_top;
         .boot_mode_o(boot_mode_o), .key_policy_o(key_policy_o), .media_policy_o(media_policy_o),
         .boot_hash_o(boot_hash_o), .sec_policy_o(sec_policy_o),
         .uart_tx_data_o(uart_tx_data_o), .uart_tx_valid_o(uart_tx_valid_o),
-        .uart_rx_data_i(8'h00), .uart_rx_valid_i(1'b0),
+        .uart_serial_tx_o(uart_serial_loop), .uart_serial_rx_i(uart_serial_loop),
         .timer_irq_o(timer_irq_o), .timer_expired_o(timer_expired_o),
         .uart_irq_o(uart_irq_o), .intc_pending_o(intc_pending_o),
         .trap_o(trap_o)

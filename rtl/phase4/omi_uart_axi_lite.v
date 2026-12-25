@@ -18,14 +18,16 @@
 //                    IRQ_EN (level interrupt source for the INTC).
 //   others/misaligned: SLVERR.
 //
-// Physical layer abstraction (deliberate v0.1 scope): this block is the
-// register-level UART.  A transmitted byte is presented as
-// uart_tx_data_o + a 1-cycle uart_tx_valid_o strobe for a downstream
-// bit-level transmitter (16x oversampling etc. lives there, clocked by
-// BAUD_DIV); TX_READY deasserts for TX_BUSY_CYCLES cycles after each byte
-// to model the busy transmitter (no FIFO in v0.1 - a write while busy is
-// rejected with SLVERR rather than silently dropped, so firmware can
-// detect it; polling STATUS bit 0 is the intended flow).
+// Physical layer (Phase 7): this block is the register-level UART.  A
+// transmitted byte is presented as uart_tx_data_o + a 1-cycle
+// uart_tx_valid_o strobe to the bit-level transmitter (omi_uart_tx),
+// whose baud_div_i is this block's BAUD_DIV register (exported on
+// baud_div_o); its tx_busy_o feeds tx_busy_i here so TX_READY follows
+// the real serial engine.  Tie tx_busy_i=0 and set TX_BUSY_CYCLES>0 to
+// run the byte interface standalone with a modelled busy time (the
+// Phase 4 peripheral TB does this).  No FIFO in v0.1 - a write while
+// busy is rejected with SLVERR rather than silently dropped; polling
+// STATUS bit 0 is the intended flow.
 //
 // RX path: bytes arrive on rx_data_i with a 1-cycle rx_valid_i strobe
 // (from the downstream serial receiver).  With LOOPBACK=1 the last
@@ -51,6 +53,8 @@ module omi_uart_axi_lite #(
     // serial-side byte interface
     output wire [7:0] uart_tx_data_o,
     output wire       uart_tx_valid_o,     // 1-cycle strobe per transmitted byte
+    input  wire       tx_busy_i,           // serial TX busy (Phase 7; tie 0 if modelled)
+    output wire [31:0] baud_div_o,         // BAUD_DIV register to the serial engines
     input  wire [7:0] rx_data_i,
     input  wire       rx_valid_i,          // 1-cycle strobe per received byte
     output wire       uart_irq_o,          // level: RX_VALID & IRQ_EN
@@ -90,7 +94,8 @@ module omi_uart_axi_lite #(
     reg [31:0] baud_div_q;
     reg        irq_en_q;
 
-    wire tx_ready = (busy_cnt_q == 32'd0);
+    wire tx_ready = (busy_cnt_q == 32'd0) & ~tx_busy_i;
+    assign baud_div_o = baud_div_q;
 
     assign uart_tx_data_o  = tx_data_q;
     assign uart_tx_valid_o = tx_pulse_q;
