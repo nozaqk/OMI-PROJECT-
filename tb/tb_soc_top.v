@@ -9,9 +9,13 @@
 //   3. attacks its own config (store 0xFFFFFFFF to SEC_POLICY - rejected)
 //   4. reads everything back into the SRAM mailbox @0x2000
 //      [0]=policy [1]=sec_ctrl [2]=hash_lo [4]=timer_status [5]=uart_loopback
-//   5. UART: sends 'O' (reads back its loopback), 'M', 'I' (polled TX_READY)
+//   5. UART: sends 'O' (reads back its SERIAL loopback byte), 'M', 'I'
+//      (polled TX_READY from the serial engine; BAUD_DIV=1)
 //   6. TIMER: one-shot compare=120 expiry, polled via STATUS
-//   7. sends '\n', writes mailbox magic [3]=0x4F4D494F, pauses in jal loop
+//   7. IRQ test: INTC enables timer+UART sources, CPU unmasks bits 3/4,
+//      timer re-armed (handler clears it, mb[6]) and a loopback 'U'
+//      generates a UART RX IRQ (handler reads DATA, mb[7]); then IRQs off
+//   8. sends '\n', writes mailbox magic [3]=0x4F4D494F, pauses in jal loop
 //
 // The TB checks pin-level policy outputs, the captured UART TX byte stream
 // ('O','M','I','\n' per boot), timer irq_o activity, and then runs the two
@@ -35,6 +39,11 @@ module tb_soc_top;
     localparam [31:0] MB_MAGIC   = 32'h0000_200C;
     localparam [31:0] MB_TIMER   = 32'h0000_2010;
     localparam [31:0] MB_UART    = 32'h0000_2014;
+    localparam [31:0] MB_IRQ_TMR = 32'h0000_2018;
+    localparam [31:0] MB_IRQ_UART = 32'h0000_201C;
+    localparam [31:0] MB_ERR_ST   = 32'h0000_2020;
+    localparam [31:0] MB_ERR_ADDR = 32'h0000_2024;
+    localparam [31:0] MB_ERR_DATA = 32'h0000_2028;
     localparam [31:0] MAGIC      = 32'h4F4D_494F;
     localparam integer MAX_CYCLES = 200000;
 
@@ -49,7 +58,9 @@ module tb_soc_top;
     wire [31:0] sec_policy_o;
     wire [7:0]  uart_tx_data_o;
     wire        uart_tx_valid_o;
-    wire        timer_irq_o, timer_expired_o;
+    wire        uart_serial_loop;   // TB external serial loopback TX->RX
+    wire        timer_irq_o, timer_expired_o, uart_irq_o;
+    wire [1:0]  intc_pending_o;
 
     omi_soc_top #(
         .SRAM_DEPTH(8192),
@@ -62,8 +73,9 @@ module tb_soc_top;
         .boot_mode_o(boot_mode_o), .key_policy_o(key_policy_o), .media_policy_o(media_policy_o),
         .boot_hash_o(boot_hash_o), .sec_policy_o(sec_policy_o),
         .uart_tx_data_o(uart_tx_data_o), .uart_tx_valid_o(uart_tx_valid_o),
-        .uart_rx_data_i(8'h00), .uart_rx_valid_i(1'b0),
+        .uart_serial_tx_o(uart_serial_loop), .uart_serial_rx_i(uart_serial_loop),
         .timer_irq_o(timer_irq_o), .timer_expired_o(timer_expired_o),
+        .uart_irq_o(uart_irq_o), .intc_pending_o(intc_pending_o),
         .trap_o(trap_o)
     );
 
@@ -71,10 +83,14 @@ module tb_soc_top;
     integer checks;
     integer pulse_count;
     integer irq_high_cycles;
+    integer eoi_rises;
+    reg     eoi_prev_any;
     reg [7:0] cap [0:63];
     integer cap_n;
 
     always @(posedge clk) begin
+        if ((dut.cpu_eoi[5:3] != 3'b000) && !eoi_prev_any) eoi_rises = eoi_rises + 1;
+        eoi_prev_any <= (dut.cpu_eoi[5:3] != 3'b000);
         if (lock_violation_o) pulse_count = pulse_count + 1;
         if (timer_irq_o) irq_high_cycles = irq_high_cycles + 1;
         if (uart_tx_valid_o) begin cap[cap_n] = uart_tx_data_o; cap_n = cap_n + 1; end
@@ -107,12 +123,22 @@ module tb_soc_top;
                 dut.u_sram0.mem[MB_CTRL >> 2]   !== 32'h0000_0007 ||
                 dut.u_sram0.mem[MB_HASHLO >> 2] !== 32'hDEAD_BEEF ||
                 dut.u_sram0.mem[MB_UART >> 2]   !== 32'h0000_004F ||
-                dut.u_sram0.mem[MB_TIMER >> 2][0] !== 1'b1) begin
+                dut.u_sram0.mem[MB_TIMER >> 2][0] !== 1'b1 ||
+                dut.u_sram0.mem[MB_IRQ_TMR >> 2] !== 32'h0000_0003 ||
+                dut.u_sram0.mem[MB_IRQ_UART >> 2] !== 32'h0000_0055 ||
+                dut.u_sram0.mem[MB_ERR_ST >> 2]   !== 32'h0000_000B ||
+                dut.u_sram0.mem[MB_ERR_ADDR >> 2] !== 32'h1000_0004 ||
+                dut.u_sram0.mem[MB_ERR_DATA >> 2] !== 32'hFFFF_FFFF) begin
                 errors = errors + 1;
                 $display("FAIL [%0s] mailbox pol=%h ctrl=%h hash=%h uart=%h timer=%h",
                          tag, dut.u_sram0.mem[MB_POLICY >> 2], dut.u_sram0.mem[MB_CTRL >> 2],
                          dut.u_sram0.mem[MB_HASHLO >> 2], dut.u_sram0.mem[MB_UART >> 2],
                          dut.u_sram0.mem[MB_TIMER >> 2]);
+                $display("FAIL [%0s] irq mailbox tmr=%h uart=%h",
+                         tag, dut.u_sram0.mem[MB_IRQ_TMR >> 2], dut.u_sram0.mem[MB_IRQ_UART >> 2]);
+                $display("FAIL [%0s] errlog mailbox st=%h addr=%h data=%h",
+                         tag, dut.u_sram0.mem[MB_ERR_ST >> 2], dut.u_sram0.mem[MB_ERR_ADDR >> 2],
+                         dut.u_sram0.mem[MB_ERR_DATA >> 2]);
             end
             checks = checks + 1;
             if (cfg_locked_o !== 1'b1 || secure_boot_en_o !== 1'b1 ||
@@ -131,16 +157,17 @@ module tb_soc_top;
         input [127:0] tag;
         begin
             checks = checks + 1;
-            if (cap_n < base_idx + 4 ||
+            if (cap_n < base_idx + 5 ||
                 cap[base_idx + 0] !== 8'h4F ||   // 'O'
                 cap[base_idx + 1] !== 8'h4D ||   // 'M'
                 cap[base_idx + 2] !== 8'h49 ||   // 'I'
-                cap[base_idx + 3] !== 8'h0A) begin  // '\n'
+                cap[base_idx + 3] !== 8'h55 ||   // 'U' (sent by IRQ test)
+                cap[base_idx + 4] !== 8'h0A) begin  // '\n'
                 errors = errors + 1;
                 $display("FAIL [%0s] UART stream wrong/streamed=%0d bytes (first=%h %h %h %h)",
                          tag, cap_n - base_idx,
                          cap[base_idx + 0], cap[base_idx + 1],
-                         cap[base_idx + 2], cap[base_idx + 3]);
+                         cap[base_idx + 2], cap[base_idx + 3], cap[base_idx + 4]);
             end
         end
     endtask
@@ -153,14 +180,21 @@ module tb_soc_top;
             dut.u_sram0.mem[MB_MAGIC >> 2]  = 32'h0;
             dut.u_sram0.mem[MB_TIMER >> 2]  = 32'h0;
             dut.u_sram0.mem[MB_UART >> 2]   = 32'h0;
+            dut.u_sram0.mem[MB_IRQ_TMR >> 2] = 32'h0;
+            dut.u_sram0.mem[MB_IRQ_UART >> 2] = 32'h0;
+            dut.u_sram0.mem[MB_ERR_ST >> 2]   = 32'h0;
+            dut.u_sram0.mem[MB_ERR_ADDR >> 2] = 32'h0;
+            dut.u_sram0.mem[MB_ERR_DATA >> 2] = 32'h0;
         end
     endtask
 
     integer pulses_before;
     integer irq_before;
+    integer eoi_before;
     integer uart_base;
     initial begin
         errors = 0; checks = 0; pulse_count = 0; irq_high_cycles = 0; cap_n = 0;
+        eoi_rises = 0; eoi_prev_any = 1'b0;
         uart_base = 0;
 
         // ---- cold boot (via ROM) -----------------------------------------
@@ -182,6 +216,11 @@ module tb_soc_top;
             errors = errors + 1;
             $display("FAIL [cold boot] timer_irq_o never asserted during firmware timer test");
         end
+        checks = checks + 1;
+        if (eoi_rises < 3) begin
+            errors = errors + 1;
+            $display("FAIL [cold boot] CPU handler EOI rises=%0d exp >=3 (timer+uart+buserr)", eoi_rises);
+        end
 
         // ---- warm reset: policy must stay locked --------------------------
         @(negedge clk); rst_n_i = 1'b0;
@@ -194,6 +233,7 @@ module tb_soc_top;
         clear_mailbox;
         pulses_before = pulse_count;
         irq_before = irq_high_cycles;
+        eoi_before = eoi_rises;
         uart_base = cap_n;
         @(negedge clk); rst_n_i = 1'b1;
         wait_magic("warm reboot");
@@ -210,6 +250,11 @@ module tb_soc_top;
             errors = errors + 1;
             $display("FAIL [warm reboot] timer did not expire/IRQ after reboot");
         end
+        checks = checks + 1;
+        if (eoi_rises < eoi_before + 3) begin
+            errors = errors + 1;
+            $display("FAIL [warm reboot] handler EOI rises=%0d exp >=%0d", eoi_rises, eoi_before + 3);
+        end
 
         // ---- POR: lock clears, firmware programs afresh -------------------
         @(negedge clk); por_n_i = 1'b0; rst_n_i = 1'b0;
@@ -220,6 +265,7 @@ module tb_soc_top;
             $display("FAIL [POR] LOCK not cleared by POR");
         end
         clear_mailbox;
+        eoi_before = eoi_rises;
         uart_base = cap_n;
         @(negedge clk); por_n_i = 1'b1;
         repeat (2) @(posedge clk);
@@ -228,6 +274,11 @@ module tb_soc_top;
         repeat (10) @(posedge clk);
         check_mailbox_and_pins("POR reboot");
         check_uart_stream(uart_base, "POR reboot");
+        checks = checks + 1;
+        if (eoi_rises < eoi_before + 3) begin
+            errors = errors + 1;
+            $display("FAIL [POR reboot] handler EOI rises=%0d exp >=%0d", eoi_rises, eoi_before + 3);
+        end
 
         if (errors == 0)
             $display("TEST PASSED (%0d checks)", checks);

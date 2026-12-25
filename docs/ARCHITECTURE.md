@@ -6,8 +6,11 @@ OMI is a small RISC-V SoC built in verified phases:
 |-------|-------------|--------------|
 | 1 | AXI4-Lite address decoder + 1-master/N-slave interconnect + SRAM slave | `tb/tb_addr_decoder.v` (17 checks), `tb/tb_axi_lite_interconnect.v` (58 checks) |
 | 2 | Lockable security register block (`omi_sec_ctrl`) | `tb/tb_sec_ctrl.v` (59 checks) |
-| 3 | Top level: PicoRV32 CPU + bus + security block, demo firmware | `tb/tb_soc_top.v` (end-to-end, see Phase 4 row) |
+| 3 | Top level: PicoRV32 CPU + bus + security block, demo firmware | `tb/tb_soc_top.v` (end-to-end, see Phase 5 row) |
 | 4 | Boot ROM slave + UART + timer; top level grown to 5 slaves, ROM boot flow | `tb/tb_phase4_peripherals.v` (41 checks), `tb/tb_soc_top.v` (18 end-to-end checks across cold/warm/POR boots) |
+| 5 | Interrupt controller (INTC) + PicoRV32 IRQ path; handler in ROM | `tb/tb_intc.v` (25 checks), `tb/tb_soc_top.v` (21 end-to-end checks across cold/warm/POR boots) |
+| 6 | Bus error monitor (ERRLOG snoop) → CPU IRQ bit 5 | `tb/tb_bus_err_mon.v` (26 checks), `tb/tb_soc_top.v` (21 end-to-end checks; deliberate locked write serviced via IRQ) |
+| 7 | Bit-level UART TX/RX (8N1, 16x oversampling) behind the byte interface | `tb/tb_uart_serial.v` (28 checks), `tb/tb_soc_top.v` (21 checks; SERIAL loopback TX->RX) |
 
 ## Why AXI4-Lite (not full AXI4)
 
@@ -35,7 +38,7 @@ the same slave ports — the slaves already speak a clean channel protocol.
 - Slaves must accept AW and W independently (standard AXI-Lite practice);
   both OMI slaves do, and the Phase 2 TB tests W-before-AW directly.
 
-## Address map (v0.2)
+## Address map (v0.4)
 
 | Address | Size | Slave |
 |---------|------|-------|
@@ -43,6 +46,8 @@ the same slave ports — the slaves already speak a clean channel protocol.
 | `0x1000_0000` | 4 KiB window | SEC_CTRL (regs at `0x00..0x17`) |
 | `0x1000_1000` | 4 KiB window | UART (byte interface, §Phase 4 peripherals) |
 | `0x1000_2000` | 4 KiB window | TIMER (one-shot counter) |
+| `0x1000_3000` | 4 KiB window | INTC (interrupt controller, Phase 5) |
+| `0x1000_4000` | 4 KiB window | ERRLOG (bus error monitor, Phase 6) |
 | `0x2000_0000` | `ROM_DEPTH*4` (default 16 KiB) | Boot ROM (read-only; writes → SLVERR) |
 | anything else | — | DECERR |
 
@@ -59,12 +64,40 @@ programming; `tools/make_demo_firmware.py` generates both images.
 
 ### Phase 4 peripherals
 
-- **UART** (`omi_uart_axi_lite`): `DATA` (W=TX byte when ready else
-  SLVERR, R=RX byte when valid else SLVERR), `STATUS` (TX_READY |
-  RX_VALID | OVERRUN), `BAUD_DIV`, `VERSION`. FIFO-less: TX_READY low for
-  `TX_BUSY_CYCLES` per byte; a downstream bit-level transmitter consumes
-  `uart_tx_data_o`/`uart_tx_valid_o`. `LOOPBACK=1` strap (top-level
-  default) feeds TX into RX for bring-up self-test.
+- **UART** (`omi_uart_axi_lite` + Phase 7 serial engines): `DATA`
+  (W=TX byte when ready else SLVERR, R=RX byte when valid else SLVERR),
+  `STATUS` (TX_READY | RX_VALID | OVERRUN | IRQ_PENDING), `BAUD_DIV`,
+  `VERSION`, `CTRL.IRQ_EN`. FIFO-less. Phase 7 (`omi_uart_tx` /
+  `omi_uart_rx` in `rtl/phase7/`): real 8N1 serial at
+  `clk/(16*BAUD_DIV)` on the `uart_serial_tx_o`/`uart_serial_rx_i` pins;
+  RX uses a 2-flop synchronizer, start-bit glitch rejection at mid-bit,
+  mid-bit data sampling, and framing-error detection. The serial TX
+  `tx_busy` feeds the byte UART's `tx_busy_i`, so TX_READY reflects the
+  wire; standalone byte-UART use (Phase 4 TB) ties it low and models
+  busy time with `TX_BUSY_CYCLES`. The old internal `LOOPBACK` byte strap
+  remains available but defaults off at top level - loopback is now
+  external serial wiring (the SoC TB connects TX pin to RX pin).
+- **ERRLOG** (`omi_bus_err_mon`, Phase 6): snoops the CPU AXI master
+  port; on BRESP/RRESP != OKAY it latches {addr, data, resp, is_write},
+  increments a count, and asserts CPU `irq[5]` (level, while ERR_STATUS
+  sticky & CTRL.IRQ_EN). Reading ERR_STATUS returns the flags then
+  clears the sticky (ADDR/DATA/COUNT persist; latest error wins). This
+  closes the hole that PicoRV32's AXI adapter ignores error responses:
+  e.g. the demo's post-lock SEC_POLICY store is now serviced by the
+  handler (mailbox[8..10]) instead of only being caught by readback.
+  The read-clear is guarded by the pre-edge sticky value so an error
+  landing on the STATUS-read handshake edge is not lost.
+- **INTC** (`omi_intc_axi_lite`, Phase 5): `CTRL` (GLOBAL_EN), `ENABLE`
+  (per-source mask), `PENDING` (live sources & ENABLE), `VERSION`,
+  `EOI_COUNT` (diagnostic rising-edge counter). Level-sensitive gated
+  outputs feed CPU `irq[3]` (timer) and `irq[4]` (UART RX). The handler
+  (in ROM at `0x2000_0800`, `PROGADDR_IRQ`) identifies sources from the
+  PicoRV32 q1 pending mask, clears each source (timer STATUS read /
+  UART DATA read), and `retirq`s. Two development catches are encoded in
+  the TBs: `LATCHED_IRQ` bits 3/4 must be 0 (level) or a latched UART
+  pending re-enters the handler after the source was consumed; and a
+  stale loopback RX byte asserts the UART IRQ the moment IRQ_EN is set,
+  so firmware drains RX before enabling it.
 - **Timer** (`omi_timer_axi_lite`): `CTRL` (ENABLE, IRQ_EN), `STATUS`
   (EXPIRED, IRQ_PENDING; read returns flags then clears EXPIRED),
   `COUNT`, `COMPARE`, `PRESCALE`, `VERSION`. One-shot: COUNT increments
@@ -72,8 +105,9 @@ programming; `tools/make_demo_firmware.py` generates both images.
   set. Reading STATUS does **not** restart it — re-arm by writing COMPARE
   or COUNT (a still-enabled timer at COUNT==COMPARE would otherwise
   re-expire one cycle after every read-clear; the peripheral TB caught
-  exactly this during development). `timer_irq_o` is exported but not yet
-  wired to the CPU IRQ input (Phase 5); firmware polls STATUS.
+  exactly this during development). The timer IRQ now also drives the CPU
+  via the INTC (Phase 5); the demo firmware uses both polling (Phase 4
+  segment) and interrupt-driven servicing (Phase 5 segment).
 
 Decoder windows must be power-of-two sized and base-aligned to their size;
 windows must not overlap (checked in the decoder TB).
@@ -119,15 +153,22 @@ The block is a policy store for the root of trust. Intended boot flow:
 
 - Core: vendored PicoRV32 (`third_party/picorv32/`, ISC), used via its
   AXI4-Lite wrapper `picorv32_axi`. Plain RV32I: no MUL/DIV, no compressed
-  ISA, core IRQ disabled (all tied off in `omi_soc_top`; `timer_irq_o`
-  is exported for the Phase 5 interrupt controller).
-- **The PicoRV32 AXI adapter does not consume BRESP/RRESP.** Bus errors
-  therefore do not trap the core; a store to a locked register or to an
-  unmapped address silently "succeeds" from the core's point of view.
-  Firmware must verify security-relevant writes by reading back — the
-  demo firmware in `tb/firmware/` does exactly this, and the SoC TB
-  checks the readbacks. (Fixing this properly means an adapter that
-  converts SLVERR/DECERR into a trap; listed under Next steps.)
+  ISA. IRQs enabled (Phase 5/6) for INTC sources on bits 3 (timer) and 4
+  (UART RX) plus ERRLOG bit 5 (bus error): `ENABLE_IRQ_TIMER=0`,
+  `MASKED_IRQ=0x7` (core-internal timer/ebreak/buserror permanently masked
+  - bit 5 is the monitor, not the core's unaligned-access source),
+  `LATCHED_IRQ=0xFFFFFFC7` (bits 3/4/5 level-sensitive). Custom
+  instructions used: `maskirq`, `getq`/`setq`, `retirq` (encodings in
+  `tools/make_demo_firmware.py`).
+- **PicoRV32's AXI adapter does not consume BRESP/RRESP** (the core would
+  otherwise never see bus errors). The Phase 6 ERRLOG monitor closes this
+  for interrupt-visible errors: SLVERR/DECERR responses latch details and
+  raise irq[5]. Caveats: the faulting instruction still completes (the
+  IRQ is taken at the next instruction boundary, so this is a deferred
+  notification, not a precise trap - a load that errored returns garbage
+  data to the core before the handler runs), and if several errors occur
+  before the handler reads the log only the latest is latched (COUNT
+  keeps the total). Firmware should still readback-verify security writes.
 - Stack pointer initializes to the top of SRAM; reset vector is the ROM
   base (`PROGADDR_RESET`, default `0x2000_0000`).
 
@@ -142,21 +183,21 @@ The block is a policy store for the root of trust. Intended boot flow:
 - ROM/SRAM contents are loaded with `$readmemh` (`ROM_INIT_FILE` /
   `SRAM_INIT_FILE`) — the simulation stand-in for mask ROM / FPGA init.
   The bus contract is the production one; only the content source differs.
-- UART is a register/byte interface (downstream bit-level TX/RX not yet
-  implemented); timer IRQ is exported but not yet connected to the CPU;
-  no GPIO or DMA yet — additional slaves on the same interconnect.
+- No GPIO or DMA yet — additional slaves on the same interconnect. INTC
+  has no priorities (handler checks q1 bits in fixed order) and EOI is
+  diagnostic only. Serial RX framing errors are pulsed out of
+  `omi_uart_rx` but not yet recorded in a UART status register.
 - Simulation-verified with Icarus Verilog (`-g2012`); Yosys frontend
   elaboration is clean (no latches). No timing sign-off, CDC, or formal
   protocol proofs are claimed.
 
-## Next steps (suggested Phase 5+)
+## Next steps (suggested Phase 8+)
 
-1. Error-aware CPU adapter: turn DECERR/SLVERR into a core trap, or add a
-   bus-error status register the firmware polls after security writes.
-2. Interrupt controller + PicoRV32 IRQ enable: wire `timer_irq_o` (and a
-   UART RX interrupt) into the CPU with a handler in ROM/SRAM.
-3. Bit-level UART TX/RX (16x oversampling serial) behind the Phase 4
-   byte interface; GPIO slave.
+1. GPIO slave (simple register-mapped pins + optional IRQ into INTC).
+2. Precise bus-error handling: replace/extend the PicoRV32 AXI adapter
+   so an erroring load's result is suppressed and the faulting PC is
+   exact (today irq[5] is a deferred, latest-wins notification).
+3. INTC priorities/claim-complete semantics if source count grows.
 4. AXI protocol formal checks (SVA) or a cocotb randomized bus test.
 5. Block-RAM SRAM variant and a synthesis/timing pass with a full
    Yosys/ABC or vendor flow.

@@ -79,6 +79,7 @@ module tb_phase4_peripherals;
     omi_uart_axi_lite #(.BASE_ADDR(UART_B), .LOOPBACK(1), .TX_BUSY_CYCLES(48)) u_uart (
         .clk(clk), .rst_n(rst_n),
         .uart_tx_data_o(uart_tx_data_o), .uart_tx_valid_o(uart_tx_valid_o),
+        .tx_busy_i(1'b0), .baud_div_o(),
         .rx_data_i(rx_data_i), .rx_valid_i(rx_valid_i),
         .s_awaddr(s_awaddr[1*32 +: 32]), .s_awprot(s_awprot[1*3 +: 3]),
         .s_awvalid(s_awvalid[1]), .s_awready(s_awready[1]),

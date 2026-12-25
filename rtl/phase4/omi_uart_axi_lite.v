@@ -10,19 +10,24 @@
 //                    RX_VALID + OVERRUN.
 //   0x04 STATUS   RO: [0] TX_READY, [1] RX_VALID, [2] OVERRUN (sticky:
 //                    an RX byte arrived while RX_VALID was still set and
-//                    was dropped; cleared by reading DATA).
+//                    was dropped; cleared by reading DATA),
+//                    [3] IRQ_PENDING (= RX_VALID & CTRL.IRQ_EN).
 //   0x08 BAUD_DIV RW: stored divisor for the external serial transmitter.
 //   0x0C VERSION  RO: 32'h5541_5231 ("UAR1").
+//   0x10 CTRL     [0] IRQ_EN RW (Phase 5): gates uart_irq_o = RX_VALID &
+//                    IRQ_EN (level interrupt source for the INTC).
 //   others/misaligned: SLVERR.
 //
-// Physical layer abstraction (deliberate v0.1 scope): this block is the
-// register-level UART.  A transmitted byte is presented as
-// uart_tx_data_o + a 1-cycle uart_tx_valid_o strobe for a downstream
-// bit-level transmitter (16x oversampling etc. lives there, clocked by
-// BAUD_DIV); TX_READY deasserts for TX_BUSY_CYCLES cycles after each byte
-// to model the busy transmitter (no FIFO in v0.1 - a write while busy is
-// rejected with SLVERR rather than silently dropped, so firmware can
-// detect it; polling STATUS bit 0 is the intended flow).
+// Physical layer (Phase 7): this block is the register-level UART.  A
+// transmitted byte is presented as uart_tx_data_o + a 1-cycle
+// uart_tx_valid_o strobe to the bit-level transmitter (omi_uart_tx),
+// whose baud_div_i is this block's BAUD_DIV register (exported on
+// baud_div_o); its tx_busy_o feeds tx_busy_i here so TX_READY follows
+// the real serial engine.  Tie tx_busy_i=0 and set TX_BUSY_CYCLES>0 to
+// run the byte interface standalone with a modelled busy time (the
+// Phase 4 peripheral TB does this).  No FIFO in v0.1 - a write while
+// busy is rejected with SLVERR rather than silently dropped; polling
+// STATUS bit 0 is the intended flow.
 //
 // RX path: bytes arrive on rx_data_i with a 1-cycle rx_valid_i strobe
 // (from the downstream serial receiver).  With LOOPBACK=1 the last
@@ -48,8 +53,11 @@ module omi_uart_axi_lite #(
     // serial-side byte interface
     output wire [7:0] uart_tx_data_o,
     output wire       uart_tx_valid_o,     // 1-cycle strobe per transmitted byte
+    input  wire       tx_busy_i,           // serial TX busy (Phase 7; tie 0 if modelled)
+    output wire [31:0] baud_div_o,         // BAUD_DIV register to the serial engines
     input  wire [7:0] rx_data_i,
     input  wire       rx_valid_i,          // 1-cycle strobe per received byte
+    output wire       uart_irq_o,          // level: RX_VALID & IRQ_EN
 
     // AXI4-Lite slave port
     input  wire [ADDR_W-1:0]   s_awaddr,
@@ -84,11 +92,14 @@ module omi_uart_axi_lite #(
     reg        rx_valid_q;
     reg        overrun_q;
     reg [31:0] baud_div_q;
+    reg        irq_en_q;
 
-    wire tx_ready = (busy_cnt_q == 32'd0);
+    wire tx_ready = (busy_cnt_q == 32'd0) & ~tx_busy_i;
+    assign baud_div_o = baud_div_q;
 
     assign uart_tx_data_o  = tx_data_q;
     assign uart_tx_valid_o = tx_pulse_q;
+    assign uart_irq_o      = rx_valid_q & irq_en_q;
 
     // --------------------------------------------------------- write chan
     localparam [1:0] W_COLLECT = 2'd0, W_RESP = 2'd1;
@@ -120,6 +131,7 @@ module omi_uart_axi_lite #(
             case (commit_off)
                 32'h00: if (!tx_ready) wr_err = 1'b1;   // DATA while busy
                 32'h08: begin end                        // BAUD_DIV: always OK
+                32'h10: begin end                        // CTRL: always OK
                 default: wr_err = 1'b1;                  // STATUS/VERSION RO, holes
             endcase
         end
@@ -178,9 +190,10 @@ module omi_uart_axi_lite #(
                 if (rx_valid_q) rd_data = {24'b0, rx_data_q};
                 else begin rd_data = {DATA_W{1'b0}}; rd_resp = RESP_SLVERR; end
             end
-            32'h04: rd_data = {29'b0, overrun_q, rx_valid_q, tx_ready};
+            32'h04: rd_data = {28'b0, (rx_valid_q & irq_en_q), overrun_q, rx_valid_q, tx_ready};
             32'h08: rd_data = baud_div_q;
             32'h0C: rd_data = VERSION;
+            32'h10: rd_data = {31'b0, irq_en_q};
             default: begin rd_data = {DATA_W{1'b0}}; rd_resp = RESP_SLVERR; end
         endcase
         if (rd_addr_q[1:0] != 2'b00) begin
@@ -222,6 +235,7 @@ module omi_uart_axi_lite #(
             rx_valid_q <= 1'b0;
             overrun_q  <= 1'b0;
             baud_div_q <= 32'd0;
+            irq_en_q   <= 1'b0;
         end else begin
             tx_pulse_q <= 1'b0;                          // strobe is 1 cycle
             if (busy_cnt_q != 32'd0)
@@ -264,6 +278,10 @@ module omi_uart_axi_lite #(
                     if (commit_strb[b])
                         baud_div_q[b*8 +: 8] <= commit_data[b*8 +: 8];
             end
+
+            // CTRL write (IRQ_EN in byte 0)
+            if (wr_commit && !wr_err && (commit_off == 32'h10) && commit_strb[0])
+                irq_en_q <= commit_data[0];
         end
     end
 

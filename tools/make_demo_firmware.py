@@ -30,6 +30,9 @@ ROM_BASE = 0x2000_0000
 APP_ROM_OFF = 0x1000           # application image offset inside the ROM
 UART_BASE = 0x1000_1000
 TIMER_BASE = 0x1000_2000
+INTC_BASE = 0x1000_3000
+ERRLOG_BASE = 0x1000_4000
+HANDLER_ROM_OFF = 0x800        # IRQ handler offset inside the ROM
 SEC_BASE = 0x1000_0000
 
 
@@ -70,6 +73,27 @@ class Asm:
     def jalr(self, rd, rs1, imm12):
         self._w(((imm12 & 0xFFF) << 20) | (rs1 << 15) | (rd << 7) | 0x67,
                 f"jalr x{rd}, {imm12}(x{rs1})")
+
+    # PicoRV32 custom0 IRQ instructions (opcode 0x0B; f7 selects the op,
+    # canonical f3 values per upstream firmware/custom_ops.S)
+    def getq(self, rd, q):
+        self._w(((q & 3) << 15) | (0b100 << 12) | (rd << 7) | 0x0B,
+                f"getq x{rd}, q{q}")
+
+    def setq(self, q, rs):
+        self._w((1 << 25) | (rs << 15) | (0b010 << 12) | ((q & 3) << 7) | 0x0B,
+                f"setq q{q}, x{rs}")
+
+    def retirq(self):
+        self._w((2 << 25) | 0x0B, "retirq")
+
+    def maskirq(self, rd, rs):
+        self._w((3 << 25) | (rs << 15) | (0b110 << 12) | (rd << 7) | 0x0B,
+                f"maskirq x{rd}, x{rs}")
+
+    def waitirq(self, rd):
+        self._w((4 << 25) | (0b100 << 12) | (rd << 7) | 0x0B,
+                f"waitirq x{rd}")
 
     def li(self, rd, val):
         """Standard lui/addi expansion."""
@@ -165,7 +189,9 @@ def build_app():
     a.sw(3, 4, 8)                                            # mb[2] hash_lo
 
     a.li(6, UART_BASE)                                       # x6 = UART
-    # send 'O', wait TX ready, read back looped byte -> mb[5]
+    a.li(2, 1)
+    a.sw(2, 6, 8)                                            # BAUD_DIV=1 (16x tick = 1 clk; Phase 7 serial)
+    # send 'O', wait TX ready, wait RX valid (serial loopback), read byte -> mb[5]
     a.li(2, 0x4F)                                            # 'O'
     a.label("uart_poll_o1")
     a.lw(8, 6, 4)
@@ -176,7 +202,11 @@ def build_app():
     a.lw(8, 6, 4)
     a.andi(8, 8, 1)
     a.beq(8, 0, "uart_poll_o2")
-    a.lw(3, 6, 0)                                            # DATA read (loopback)
+    a.label("uart_poll_rx")
+    a.lw(8, 6, 4)
+    a.andi(8, 8, 2)                                          # RX_VALID (serial byte received)
+    a.beq(8, 0, "uart_poll_rx")
+    a.lw(3, 6, 0)                                            # DATA read (serial loopback)
     a.sw(3, 4, 20)                                           # mb[5] = uart_rx
 
     for ch, name in ((0x4D, "m"), (0x49, "i")):              # 'M', 'I' (no readback)
@@ -198,6 +228,48 @@ def build_app():
     a.andi(8, 8, 1)
     a.beq(8, 0, "timer_poll")
 
+    # ---- interrupt test (Phase 5): INTC + CPU IRQ (timer bit3, uart bit4)
+    a.li(9, INTC_BASE)                                       # x9 = INTC
+    a.li(2, 3)
+    a.sw(2, 9, 4)                                            # INTC ENABLE = timer|uart
+    a.li(2, 1)
+    a.sw(2, 9, 0)                                            # INTC CTRL global on
+    a.li(2, 0xFFFFFFC7)   # unmask CPU bits 3,4,5 (timer, uart, bus-err)
+    a.maskirq(0, 2)                                          # CPU unmask bits 3,4
+    a.lw(8, 6, 0)                                            # drain stale loopback RX (e.g. 'M')
+    a.li(2, 1)
+    a.sw(2, 6, 16)                                           # UART CTRL irq_en=1
+    a.li(10, ERRLOG_BASE)                                    # x10 = ERRLOG
+    a.lw(8, 10, 0)                                           # drain sticky from the early attack
+    a.li(2, 1)
+    a.sw(2, 10, 16)                                          # ERRLOG CTRL irq_en=1
+    a.li(2, 0xFFFF_FFFF)
+    a.sw(2, 1, 4)                                            # deliberate locked POLICY write -> SLVERR -> IRQ5
+    a.label("irq_poll_e")
+    a.lw(8, 4, 32)
+    a.beq(8, 0, "irq_poll_e")                                # mb[8] = handler-written error status
+    a.li(2, 80)
+    a.sw(2, 7, 12)                                           # TIMER COMPARE=80 (re-arm)
+    a.sw(0, 7, 8)                                            # TIMER COUNT=0
+    a.li(2, 3)
+    a.sw(2, 7, 0)                                            # TIMER enable|irq_en
+    a.label("irq_poll_t")
+    a.lw(8, 4, 24)
+    a.beq(8, 0, "irq_poll_t")                                # mb[6] = handler-written timer status
+    a.li(2, 0x55)                                            # 'U'
+    a.label("uart_poll_u")
+    a.lw(8, 6, 4)
+    a.andi(8, 8, 1)
+    a.beq(8, 0, "uart_poll_u")
+    a.sw(2, 6, 0)                                            # loopback -> RX irq
+    a.label("irq_poll_u")
+    a.lw(8, 4, 28)
+    a.beq(8, 0, "irq_poll_u")                                # mb[7] = handler-read UART byte
+    a.li(2, 0xFFFFFFFF)
+    a.maskirq(0, 2)                                          # CPU mask all again
+    a.li(2, 0)
+    a.sw(2, 9, 0)                                            # INTC global off
+
     a.li(2, 0x0A)                                            # '\n'
     a.label("uart_poll_nl")
     a.lw(8, 6, 4)
@@ -209,6 +281,58 @@ def build_app():
     a.sw(2, 4, 12)                                           # mb[3] = magic (last!)
     a.label("hang")
     a.jal(0, "hang")
+    return a.assemble()
+
+
+def build_handler():
+    """IRQ handler placed in ROM at HANDLER_ROM_OFF (PROGADDR_IRQ).
+
+    PicoRV32 entry contract: q1 = pending mask (bit3 timer, bit4 uart),
+    eoi asserted during the handler, retirq returns to q0.  The handler
+    preserves x1/x2 via q2/q3 and x3-x11 in SRAM scratch at 0x3000, then
+    clears each source it services (timer STATUS read, UART DATA read)
+    and records evidence in mailbox mb[6]/mb[7].
+    """
+    a = Asm()
+    a.setq(2, 1)                                             # q2 = x1
+    a.setq(3, 2)                                             # q3 = x2
+    a.getq(1, 1)                                             # x1 = q1 pending
+    a.li(2, 0x0000_3000)                                     # scratch
+    for i, r in enumerate((3, 4, 5, 6, 7, 8, 9, 10, 11)):
+        a.sw(r, 2, i * 4)
+    a.andi(5, 1, 8)                                          # timer bit3?
+    a.beq(5, 0, "no_timer")
+    a.li(2, TIMER_BASE)
+    a.lw(5, 2, 4)                                            # STATUS read clears EXPIRED
+    a.li(2, 0x0000_2000)
+    a.sw(5, 2, 24)                                           # mb[6] = timer status
+    a.label("no_timer")
+    a.andi(5, 1, 16)                                         # uart bit4?
+    a.beq(5, 0, "chk_err")
+    a.li(2, UART_BASE)
+    a.lw(5, 2, 0)                                            # DATA read consumes RX byte
+    a.li(2, 0x0000_2000)
+    a.sw(5, 2, 28)                                           # mb[7] = uart byte
+    a.label("chk_err")
+    a.andi(5, 1, 32)                                         # bus-error bit5?
+    a.beq(5, 0, "done")
+    a.li(2, ERRLOG_BASE)
+    a.lw(6, 2, 0)                                            # STATUS (clears sticky source)
+    a.lw(5, 2, 4)                                            # ADDR
+    a.li(2, 0x0000_2000)
+    a.sw(6, 2, 32)                                           # mb[8] = error status
+    a.sw(5, 2, 36)                                           # mb[9] = error addr
+    a.li(2, ERRLOG_BASE)
+    a.lw(5, 2, 8)                                            # DATA
+    a.li(2, 0x0000_2000)
+    a.sw(5, 2, 40)                                           # mb[10] = error data
+    a.label("done")
+    a.li(2, 0x0000_3000)
+    for i, r in enumerate((3, 4, 5, 6, 7, 8, 9, 10, 11)):
+        a.lw(r, 2, i * 4)
+    a.getq(1, 2)                                             # x1 restored
+    a.getq(2, 3)                                             # x2 restored
+    a.retirq()
     return a.assemble()
 
 
@@ -254,10 +378,18 @@ def main():
                   "# Application image (runs from SRAM 0x0, copied there by boot ROM).\n",
                   app_listing)
 
+    handler_words, handler_listing = build_handler()
     rom_words = list(boot_words)
-    rom_words += [0] * (APP_ROM_OFF // 4 - len(rom_words))  # pad to app offset
+    rom_words += [0] * (HANDLER_ROM_OFF // 4 - len(rom_words))  # pad to handler
+    assert len(rom_words) == HANDLER_ROM_OFF // 4
+    rom_words += handler_words
+    rom_words += [0] * (APP_ROM_OFF // 4 - len(rom_words))      # pad to app offset
     assert len(rom_words) == APP_ROM_OFF // 4
     rom_words += app_words
+    write_listing(os.path.join(FW_DIR, "irq_handler.s"),
+                  "# irq_handler.s - generated by tools/make_demo_firmware.py; do not edit\n"
+                  "# PicoRV32 IRQ handler at ROM 0x2000_0800 (PROGADDR_IRQ).\n",
+                  handler_listing)
     write_hex(os.path.join(FW_DIR, "boot_rom.hex"), rom_words)
     write_listing(os.path.join(FW_DIR, "boot_rom.s"),
                   "# boot_rom.s - generated by tools/make_demo_firmware.py; do not edit\n"
@@ -265,10 +397,11 @@ def main():
                   boot_listing)
 
     print(f"app: {len(app_words)} words ({len(app_words)*4} bytes)")
-    print(f"boot: {len(boot_words)} words; ROM image: {len(rom_words)} words")
+    print(f"boot: {len(boot_words)} words; handler: {len(handler_words)} words; ROM image: {len(rom_words)} words")
     print("expected mailbox: [0]=0x2A5 [1]=0x7 [2]=0xDEADBEEF [3]=0x4F4D494F "
-          "[4]=timer_status(expired=1) [5]=0x4F ('O' loopback)")
-    print("expected UART TX stream: 'O' 'M' 'I' '\\n'")
+          "[4]=timer poll status [5]=0x4F ('O') [6]=0x3 (handler timer status) "
+          "[7]=0x55 ('U' via IRQ) [8]=0xB [9]=0x10000004 [10]=0xFFFFFFFF (bus err)")
+    print("expected UART TX stream: 'O' 'M' 'I' 'U' '\\n'")
 
 
 if __name__ == "__main__":
