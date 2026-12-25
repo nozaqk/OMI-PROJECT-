@@ -11,6 +11,7 @@ OMI is a small RISC-V SoC built in verified phases:
 | 5 | Interrupt controller (INTC) + PicoRV32 IRQ path; handler in ROM | `tb/tb_intc.v` (25 checks), `tb/tb_soc_top.v` (21 end-to-end checks across cold/warm/POR boots) |
 | 6 | Bus error monitor (ERRLOG snoop) → CPU IRQ bit 5 | `tb/tb_bus_err_mon.v` (26 checks), `tb/tb_soc_top.v` (21 end-to-end checks; deliberate locked write serviced via IRQ) |
 | 7 | Bit-level UART TX/RX (8N1, 16x oversampling) behind the byte interface | `tb/tb_uart_serial.v` (28 checks), `tb/tb_soc_top.v` (21 checks; SERIAL loopback TX->RX) |
+| 8 | GPIO slave (8 pins, edge IRQ via INTC bit 6) | `tb/tb_gpio.v` (44 checks), `tb/tb_soc_top.v` (21 checks; GPIO pin loopback) |
 
 ## Why AXI4-Lite (not full AXI4)
 
@@ -38,7 +39,7 @@ the same slave ports — the slaves already speak a clean channel protocol.
 - Slaves must accept AW and W independently (standard AXI-Lite practice);
   both OMI slaves do, and the Phase 2 TB tests W-before-AW directly.
 
-## Address map (v0.4)
+## Address map (v0.5)
 
 | Address | Size | Slave |
 |---------|------|-------|
@@ -48,6 +49,7 @@ the same slave ports — the slaves already speak a clean channel protocol.
 | `0x1000_2000` | 4 KiB window | TIMER (one-shot counter) |
 | `0x1000_3000` | 4 KiB window | INTC (interrupt controller, Phase 5) |
 | `0x1000_4000` | 4 KiB window | ERRLOG (bus error monitor, Phase 6) |
+| `0x1000_5000` | 4 KiB window | GPIO (8 pins + edge IRQ, Phase 8) |
 | `0x2000_0000` | `ROM_DEPTH*4` (default 16 KiB) | Boot ROM (read-only; writes → SLVERR) |
 | anything else | — | DECERR |
 
@@ -87,10 +89,18 @@ programming; `tools/make_demo_firmware.py` generates both images.
   handler (mailbox[8..10]) instead of only being caught by readback.
   The read-clear is guarded by the pre-edge sticky value so an error
   landing on the STATUS-read handshake edge is not lost.
+- **GPIO** (`omi_gpio_axi_lite`, Phase 8): `DATA` (output latch; reads
+  mux latch-vs-pin by DIR), `DIR` (1=output), `INT_EN`, `INT_STATUS`
+  (rising-edge capture on the 2-flop-synchronised pins, write-1-to-clear;
+  capture is INT_EN-independent, `irq_o` is the masked OR), `VERSION`.
+  Pins `gpio_o`/`gpio_i`/`gpio_oe_o` at top level; the level IRQ enters
+  the INTC and reaches the CPU as `irq[6]` (handler W1C-clears it,
+  mailbox[11]).
 - **INTC** (`omi_intc_axi_lite`, Phase 5): `CTRL` (GLOBAL_EN), `ENABLE`
   (per-source mask), `PENDING` (live sources & ENABLE), `VERSION`,
   `EOI_COUNT` (diagnostic rising-edge counter). Level-sensitive gated
-  outputs feed CPU `irq[3]` (timer) and `irq[4]` (UART RX). The handler
+  outputs feed CPU `irq[3]` (timer), `irq[4]` (UART RX) and `irq[6]`
+  (GPIO, Phase 8). The handler
   (in ROM at `0x2000_0800`, `PROGADDR_IRQ`) identifies sources from the
   PicoRV32 q1 pending mask, clears each source (timer STATUS read /
   UART DATA read), and `retirq`s. Two development catches are encoded in
@@ -183,7 +193,10 @@ The block is a policy store for the root of trust. Intended boot flow:
 - ROM/SRAM contents are loaded with `$readmemh` (`ROM_INIT_FILE` /
   `SRAM_INIT_FILE`) — the simulation stand-in for mask ROM / FPGA init.
   The bus contract is the production one; only the content source differs.
-- No GPIO or DMA yet — additional slaves on the same interconnect. INTC
+- No DMA yet — additional slaves on the same interconnect. GPIO has no
+  glitch filtering beyond the 2-flop synchronizer (single-cycle input
+  pulses may or may not be captured) and rising-edge-only IRQ capture.
+  INTC
   has no priorities (handler checks q1 bits in fixed order) and EOI is
   diagnostic only. Serial RX framing errors are pulsed out of
   `omi_uart_rx` but not yet recorded in a UART status register.
@@ -191,10 +204,9 @@ The block is a policy store for the root of trust. Intended boot flow:
   elaboration is clean (no latches). No timing sign-off, CDC, or formal
   protocol proofs are claimed.
 
-## Next steps (suggested Phase 8+)
+## Next steps (suggested Phase 9+)
 
-1. GPIO slave (simple register-mapped pins + optional IRQ into INTC).
-2. Precise bus-error handling: replace/extend the PicoRV32 AXI adapter
+1. Precise bus-error handling: replace/extend the PicoRV32 AXI adapter
    so an erroring load's result is suppressed and the faulting PC is
    exact (today irq[5] is a deferred, latest-wins notification).
 3. INTC priorities/claim-complete semantics if source count grows.

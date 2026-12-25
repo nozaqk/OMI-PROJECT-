@@ -15,7 +15,10 @@
 //   7. IRQ test: INTC enables timer+UART sources, CPU unmasks bits 3/4,
 //      timer re-armed (handler clears it, mb[6]) and a loopback 'U'
 //      generates a UART RX IRQ (handler reads DATA, mb[7]); then IRQs off
-//   8. sends '\n', writes mailbox magic [3]=0x4F4D494F, pauses in jal loop
+//   8. GPIO test (Phase 8): pin0 output looped (TB wire) to pin0 input,
+//      DATA=1 rising edge -> GPIO IRQ via INTC bit6 (handler W1C-clears,
+//      mb[11] = INT_STATUS)
+//   9. sends '\n', writes mailbox magic [3]=0x4F4D494F, pauses in jal loop
 //
 // The TB checks pin-level policy outputs, the captured UART TX byte stream
 // ('O','M','I','\n' per boot), timer irq_o activity, and then runs the two
@@ -44,6 +47,7 @@ module tb_soc_top;
     localparam [31:0] MB_ERR_ST   = 32'h0000_2020;
     localparam [31:0] MB_ERR_ADDR = 32'h0000_2024;
     localparam [31:0] MB_ERR_DATA = 32'h0000_2028;
+    localparam [31:0] MB_IRQ_GPIO = 32'h0000_202C;
     localparam [31:0] MAGIC      = 32'h4F4D_494F;
     localparam integer MAX_CYCLES = 200000;
 
@@ -60,7 +64,8 @@ module tb_soc_top;
     wire        uart_tx_valid_o;
     wire        uart_serial_loop;   // TB external serial loopback TX->RX
     wire        timer_irq_o, timer_expired_o, uart_irq_o;
-    wire [1:0]  intc_pending_o;
+    wire [2:0]  intc_pending_o;
+    wire [7:0]  gpio_loop;        // TB external GPIO loopback pin0 out -> pin0 in
 
     omi_soc_top #(
         .SRAM_DEPTH(8192),
@@ -76,6 +81,7 @@ module tb_soc_top;
         .uart_serial_tx_o(uart_serial_loop), .uart_serial_rx_i(uart_serial_loop),
         .timer_irq_o(timer_irq_o), .timer_expired_o(timer_expired_o),
         .uart_irq_o(uart_irq_o), .intc_pending_o(intc_pending_o),
+        .gpio_o(gpio_loop), .gpio_i(gpio_loop), .gpio_oe_o(),
         .trap_o(trap_o)
     );
 
@@ -89,8 +95,8 @@ module tb_soc_top;
     integer cap_n;
 
     always @(posedge clk) begin
-        if ((dut.cpu_eoi[5:3] != 3'b000) && !eoi_prev_any) eoi_rises = eoi_rises + 1;
-        eoi_prev_any <= (dut.cpu_eoi[5:3] != 3'b000);
+        if ((dut.cpu_eoi[6:3] != 4'b0000) && !eoi_prev_any) eoi_rises = eoi_rises + 1;
+        eoi_prev_any <= (dut.cpu_eoi[6:3] != 4'b0000);
         if (lock_violation_o) pulse_count = pulse_count + 1;
         if (timer_irq_o) irq_high_cycles = irq_high_cycles + 1;
         if (uart_tx_valid_o) begin cap[cap_n] = uart_tx_data_o; cap_n = cap_n + 1; end
@@ -128,7 +134,8 @@ module tb_soc_top;
                 dut.u_sram0.mem[MB_IRQ_UART >> 2] !== 32'h0000_0055 ||
                 dut.u_sram0.mem[MB_ERR_ST >> 2]   !== 32'h0000_000B ||
                 dut.u_sram0.mem[MB_ERR_ADDR >> 2] !== 32'h1000_0004 ||
-                dut.u_sram0.mem[MB_ERR_DATA >> 2] !== 32'hFFFF_FFFF) begin
+                dut.u_sram0.mem[MB_ERR_DATA >> 2] !== 32'hFFFF_FFFF ||
+                dut.u_sram0.mem[MB_IRQ_GPIO >> 2] !== 32'h0000_0001) begin
                 errors = errors + 1;
                 $display("FAIL [%0s] mailbox pol=%h ctrl=%h hash=%h uart=%h timer=%h",
                          tag, dut.u_sram0.mem[MB_POLICY >> 2], dut.u_sram0.mem[MB_CTRL >> 2],
@@ -139,6 +146,8 @@ module tb_soc_top;
                 $display("FAIL [%0s] errlog mailbox st=%h addr=%h data=%h",
                          tag, dut.u_sram0.mem[MB_ERR_ST >> 2], dut.u_sram0.mem[MB_ERR_ADDR >> 2],
                          dut.u_sram0.mem[MB_ERR_DATA >> 2]);
+                $display("FAIL [%0s] gpio mailbox int_status=%h",
+                         tag, dut.u_sram0.mem[MB_IRQ_GPIO >> 2]);
             end
             checks = checks + 1;
             if (cfg_locked_o !== 1'b1 || secure_boot_en_o !== 1'b1 ||
@@ -185,6 +194,7 @@ module tb_soc_top;
             dut.u_sram0.mem[MB_ERR_ST >> 2]   = 32'h0;
             dut.u_sram0.mem[MB_ERR_ADDR >> 2] = 32'h0;
             dut.u_sram0.mem[MB_ERR_DATA >> 2] = 32'h0;
+            dut.u_sram0.mem[MB_IRQ_GPIO >> 2] = 32'h0;
         end
     endtask
 
@@ -217,9 +227,9 @@ module tb_soc_top;
             $display("FAIL [cold boot] timer_irq_o never asserted during firmware timer test");
         end
         checks = checks + 1;
-        if (eoi_rises < 3) begin
+        if (eoi_rises < 4) begin
             errors = errors + 1;
-            $display("FAIL [cold boot] CPU handler EOI rises=%0d exp >=3 (timer+uart+buserr)", eoi_rises);
+            $display("FAIL [cold boot] CPU handler EOI rises=%0d exp >=4 (timer+uart+buserr+gpio)", eoi_rises);
         end
 
         // ---- warm reset: policy must stay locked --------------------------
@@ -251,9 +261,9 @@ module tb_soc_top;
             $display("FAIL [warm reboot] timer did not expire/IRQ after reboot");
         end
         checks = checks + 1;
-        if (eoi_rises < eoi_before + 3) begin
+        if (eoi_rises < eoi_before + 4) begin
             errors = errors + 1;
-            $display("FAIL [warm reboot] handler EOI rises=%0d exp >=%0d", eoi_rises, eoi_before + 3);
+            $display("FAIL [warm reboot] handler EOI rises=%0d exp >=%0d", eoi_rises, eoi_before + 4);
         end
 
         // ---- POR: lock clears, firmware programs afresh -------------------
@@ -275,9 +285,9 @@ module tb_soc_top;
         check_mailbox_and_pins("POR reboot");
         check_uart_stream(uart_base, "POR reboot");
         checks = checks + 1;
-        if (eoi_rises < eoi_before + 3) begin
+        if (eoi_rises < eoi_before + 4) begin
             errors = errors + 1;
-            $display("FAIL [POR reboot] handler EOI rises=%0d exp >=%0d", eoi_rises, eoi_before + 3);
+            $display("FAIL [POR reboot] handler EOI rises=%0d exp >=%0d", eoi_rises, eoi_before + 4);
         end
 
         if (errors == 0)

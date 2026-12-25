@@ -32,6 +32,7 @@ UART_BASE = 0x1000_1000
 TIMER_BASE = 0x1000_2000
 INTC_BASE = 0x1000_3000
 ERRLOG_BASE = 0x1000_4000
+GPIO_BASE = 0x1000_5000
 HANDLER_ROM_OFF = 0x800        # IRQ handler offset inside the ROM
 SEC_BASE = 0x1000_0000
 
@@ -230,12 +231,12 @@ def build_app():
 
     # ---- interrupt test (Phase 5): INTC + CPU IRQ (timer bit3, uart bit4)
     a.li(9, INTC_BASE)                                       # x9 = INTC
-    a.li(2, 3)
-    a.sw(2, 9, 4)                                            # INTC ENABLE = timer|uart
+    a.li(2, 7)
+    a.sw(2, 9, 4)                                            # INTC ENABLE = timer|uart|gpio
     a.li(2, 1)
     a.sw(2, 9, 0)                                            # INTC CTRL global on
-    a.li(2, 0xFFFFFFC7)   # unmask CPU bits 3,4,5 (timer, uart, bus-err)
-    a.maskirq(0, 2)                                          # CPU unmask bits 3,4
+    a.li(2, 0xFFFFFF87)   # unmask CPU bits 3,4,5,6 (timer, uart, bus-err, gpio)
+    a.maskirq(0, 2)                                          # CPU unmask bits 3,4,5,6
     a.lw(8, 6, 0)                                            # drain stale loopback RX (e.g. 'M')
     a.li(2, 1)
     a.sw(2, 6, 16)                                           # UART CTRL irq_en=1
@@ -265,6 +266,21 @@ def build_app():
     a.label("irq_poll_u")
     a.lw(8, 4, 28)
     a.beq(8, 0, "irq_poll_u")                                # mb[7] = handler-read UART byte
+    # ---- GPIO edge IRQ test (Phase 8): pin0 output looped to pin0 input
+    a.li(11, GPIO_BASE)                                      # x11 = GPIO
+    a.li(2, 0)
+    a.sw(2, 11, 0)                                           # DATA=0
+    a.li(2, 1)
+    a.sw(2, 11, 4)                                           # DIR pin0 = output
+    a.li(2, 0xFF)
+    a.sw(2, 11, 12)                                          # INT_STATUS clear (W1C)
+    a.li(2, 1)
+    a.sw(2, 11, 8)                                           # INT_EN pin0
+    a.li(2, 1)
+    a.sw(2, 11, 0)                                           # DATA pin0=1 -> rising edge on looped pin -> IRQ6
+    a.label("irq_poll_g")
+    a.lw(8, 4, 44)
+    a.beq(8, 0, "irq_poll_g")                                # mb[11] = handler-read GPIO INT_STATUS
     a.li(2, 0xFFFFFFFF)
     a.maskirq(0, 2)                                          # CPU mask all again
     a.li(2, 0)
@@ -290,8 +306,8 @@ def build_handler():
     PicoRV32 entry contract: q1 = pending mask (bit3 timer, bit4 uart),
     eoi asserted during the handler, retirq returns to q0.  The handler
     preserves x1/x2 via q2/q3 and x3-x11 in SRAM scratch at 0x3000, then
-    clears each source it services (timer STATUS read, UART DATA read)
-    and records evidence in mailbox mb[6]/mb[7].
+    clears each source it services (timer STATUS read, UART DATA read,
+    GPIO INT_STATUS W1C) and records evidence in mb[6]/mb[7]/mb[11].
     """
     a = Asm()
     a.setq(2, 1)                                             # q2 = x1
@@ -308,11 +324,21 @@ def build_handler():
     a.sw(5, 2, 24)                                           # mb[6] = timer status
     a.label("no_timer")
     a.andi(5, 1, 16)                                         # uart bit4?
-    a.beq(5, 0, "chk_err")
+    a.beq(5, 0, "chk_gpio")
     a.li(2, UART_BASE)
     a.lw(5, 2, 0)                                            # DATA read consumes RX byte
     a.li(2, 0x0000_2000)
     a.sw(5, 2, 28)                                           # mb[7] = uart byte
+    a.label("chk_gpio")
+    a.andi(5, 1, 64)                                         # gpio bit6?
+    a.beq(5, 0, "chk_err")
+    a.li(2, GPIO_BASE)
+    a.lw(5, 2, 12)                                           # INT_STATUS
+    a.li(2, 0x0000_2000)
+    a.sw(5, 2, 44)                                           # mb[11] = gpio int status
+    a.li(2, GPIO_BASE)
+    a.li(6, 1)
+    a.sw(6, 2, 12)                                           # W1C clear bit0 (source clear before retirq)
     a.label("chk_err")
     a.andi(5, 1, 32)                                         # bus-error bit5?
     a.beq(5, 0, "done")
