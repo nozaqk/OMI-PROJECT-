@@ -33,6 +33,7 @@ TIMER_BASE = 0x1000_2000
 INTC_BASE = 0x1000_3000
 ERRLOG_BASE = 0x1000_4000
 GPIO_BASE = 0x1000_5000
+DMA_BASE = 0x1000_6000
 HANDLER_ROM_OFF = 0x800        # IRQ handler offset inside the ROM
 SEC_BASE = 0x1000_0000
 
@@ -231,12 +232,12 @@ def build_app():
 
     # ---- interrupt test (Phase 5): INTC + CPU IRQ (timer bit3, uart bit4)
     a.li(9, INTC_BASE)                                       # x9 = INTC
-    a.li(2, 7)
-    a.sw(2, 9, 4)                                            # INTC ENABLE = timer|uart|gpio
+    a.li(2, 15)
+    a.sw(2, 9, 4)                                            # INTC ENABLE = timer|uart|gpio|dma
     a.li(2, 1)
     a.sw(2, 9, 0)                                            # INTC CTRL global on
-    a.li(2, 0xFFFFFF83)   # unmask CPU bits 2,3,4,6 (precise buserr, timer, uart, gpio)
-    a.maskirq(0, 2)                                          # CPU unmask bits 2,3,4,6
+    a.li(2, 0xFFFFFF03)   # unmask CPU bits 2,3,4,6,7 (buserr, timer, uart, gpio, dma)
+    a.maskirq(0, 2)                                          # CPU unmask bits 2,3,4,6,7
     a.lw(8, 6, 0)                                            # drain stale loopback RX (e.g. 'M')
     a.li(2, 1)
     a.sw(2, 6, 16)                                           # UART CTRL irq_en=1
@@ -281,6 +282,27 @@ def build_app():
     a.label("irq_poll_g")
     a.lw(8, 4, 44)
     a.beq(8, 0, "irq_poll_g")                                # mb[11] = handler-read GPIO INT_STATUS
+    # ---- DMA copy test (Phase 10): SRAM 0x4000 -> 0x4100, 4 words, IRQ7
+    a.li(11, DMA_BASE)                                       # x11 = DMA
+    a.li(12, 0x0000_4000)                                    # x12 = src buffer
+    a.li(2, 0x11111111)
+    a.sw(2, 12, 0)
+    a.li(2, 0x22222222)
+    a.sw(2, 12, 4)
+    a.li(2, 0x33333333)
+    a.sw(2, 12, 8)
+    a.li(2, 0x44444444)
+    a.sw(2, 12, 12)
+    a.sw(12, 11, 4)                                          # DMA SRC = 0x4000
+    a.li(2, 0x0000_4100)
+    a.sw(2, 11, 8)                                           # DMA DST = 0x4100
+    a.li(2, 4)
+    a.sw(2, 11, 12)                                          # DMA LEN = 4 words
+    a.li(2, 3)
+    a.sw(2, 11, 0)                                           # DMA CTRL = irq_en | start
+    a.label("irq_poll_d")
+    a.lw(8, 4, 56)
+    a.beq(8, 0, "irq_poll_d")                                # mb[14] = handler-read DMA STATUS
     a.li(2, 0xFFFFFFFF)
     a.maskirq(0, 2)                                          # CPU mask all again
     a.li(2, 0)
@@ -331,7 +353,7 @@ def build_handler():
     a.sw(5, 2, 28)                                           # mb[7] = uart byte
     a.label("chk_gpio")
     a.andi(5, 1, 64)                                         # gpio bit6?
-    a.beq(5, 0, "chk_err")
+    a.beq(5, 0, "chk_dma")
     a.li(2, GPIO_BASE)
     a.lw(5, 2, 12)                                           # INT_STATUS
     a.li(2, 0x0000_2000)
@@ -339,6 +361,20 @@ def build_handler():
     a.li(2, GPIO_BASE)
     a.li(6, 1)
     a.sw(6, 2, 12)                                           # W1C clear bit0 (source clear before retirq)
+    a.label("chk_dma")
+    a.andi(5, 1, 128)                                        # dma bit7?
+    a.beq(5, 0, "chk_err")
+    a.li(2, DMA_BASE)
+    a.lw(5, 2, 16)                                           # STATUS (DONE|ERROR)
+    a.li(2, 0x0000_2000)
+    a.sw(5, 2, 56)                                           # mb[14] = dma status
+    a.li(2, DMA_BASE)
+    a.lw(5, 2, 20)                                           # WORDS_DONE
+    a.li(2, 0x0000_2000)
+    a.sw(5, 2, 60)                                           # mb[15] = dma words done
+    a.li(2, DMA_BASE)
+    a.li(6, 6)
+    a.sw(6, 2, 16)                                           # STATUS W1C clear DONE|ERROR
     a.label("chk_err")
     a.andi(5, 1, 4)                                          # precise bus-error bit2?
     a.beq(5, 0, "done")

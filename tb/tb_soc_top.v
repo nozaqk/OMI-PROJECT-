@@ -49,6 +49,9 @@ module tb_soc_top;
     localparam [31:0] MB_ERR_DATA = 32'h0000_2028;
     localparam [31:0] MB_IRQ_GPIO = 32'h0000_202C;
     localparam [31:0] MB_FAULT_PC = 32'h0000_2030;   // precise bus-error q0 (Phase 9)
+    localparam [31:0] MB_DMA_ST   = 32'h0000_2038;   // handler-read DMA STATUS (Phase 10)
+    localparam [31:0] MB_DMA_WORDS = 32'h0000_203C;  // handler-read DMA WORDS_DONE
+    localparam [31:0] MB_DMA_DST  = 32'h0000_4100;   // DMA destination buffer in SRAM
     localparam [31:0] MAGIC      = 32'h4F4D_494F;
     localparam integer MAX_CYCLES = 200000;
 
@@ -65,7 +68,7 @@ module tb_soc_top;
     wire        uart_tx_valid_o;
     wire        uart_serial_loop;   // TB external serial loopback TX->RX
     wire        timer_irq_o, timer_expired_o, uart_irq_o;
-    wire [2:0]  intc_pending_o;
+    wire [3:0]  intc_pending_o;
     wire [7:0]  gpio_loop;        // TB external GPIO loopback pin0 out -> pin0 in
 
     omi_soc_top #(
@@ -96,8 +99,8 @@ module tb_soc_top;
     integer cap_n;
 
     always @(posedge clk) begin
-        if ((dut.cpu_eoi[6:2] != 5'b00000) && !eoi_prev_any) eoi_rises = eoi_rises + 1;
-        eoi_prev_any <= (dut.cpu_eoi[6:2] != 5'b00000);
+        if ((dut.cpu_eoi[7:2] != 6'b000000) && !eoi_prev_any) eoi_rises = eoi_rises + 1;
+        eoi_prev_any <= (dut.cpu_eoi[7:2] != 6'b000000);
         if (lock_violation_o) pulse_count = pulse_count + 1;
         if (timer_irq_o) irq_high_cycles = irq_high_cycles + 1;
         if (uart_tx_valid_o) begin cap[cap_n] = uart_tx_data_o; cap_n = cap_n + 1; end
@@ -137,7 +140,9 @@ module tb_soc_top;
                 dut.u_sram0.mem[MB_ERR_ADDR >> 2] !== 32'h1000_0004 ||
                 dut.u_sram0.mem[MB_ERR_DATA >> 2] !== 32'hFFFF_FFFF ||
                 dut.u_sram0.mem[MB_IRQ_GPIO >> 2] !== 32'h0000_0001 ||
-                dut.u_sram0.mem[MB_FAULT_PC >> 2] !== 32'h0000_0158) begin
+                dut.u_sram0.mem[MB_FAULT_PC >> 2] !== 32'h0000_0158 ||
+                dut.u_sram0.mem[MB_DMA_ST >> 2]   !== 32'h0000_0002 ||
+                dut.u_sram0.mem[MB_DMA_WORDS >> 2] !== 32'h0000_0004) begin
                 errors = errors + 1;
                 $display("FAIL [%0s] mailbox pol=%h ctrl=%h hash=%h uart=%h timer=%h",
                          tag, dut.u_sram0.mem[MB_POLICY >> 2], dut.u_sram0.mem[MB_CTRL >> 2],
@@ -149,8 +154,19 @@ module tb_soc_top;
                          tag, dut.u_sram0.mem[MB_ERR_ST >> 2], dut.u_sram0.mem[MB_ERR_ADDR >> 2],
                          dut.u_sram0.mem[MB_ERR_DATA >> 2]);
                 $display("FAIL [%0s] faultpc mailbox q0=%h (exp 158)", tag, dut.u_sram0.mem[MB_FAULT_PC >> 2]);
+                $display("FAIL [%0s] dma mailbox st=%h words=%h dst0=%h", tag, dut.u_sram0.mem[MB_DMA_ST >> 2], dut.u_sram0.mem[MB_DMA_WORDS >> 2], dut.u_sram0.mem[MB_DMA_DST >> 2]);
                 $display("FAIL [%0s] gpio mailbox int_status=%h",
                          tag, dut.u_sram0.mem[MB_IRQ_GPIO >> 2]);
+            end
+            checks = checks + 1;
+            if (dut.u_sram0.mem[MB_DMA_DST >> 2]        !== 32'h1111_1111 ||
+                dut.u_sram0.mem[(MB_DMA_DST >> 2) + 1] !== 32'h2222_2222 ||
+                dut.u_sram0.mem[(MB_DMA_DST >> 2) + 2] !== 32'h3333_3333 ||
+                dut.u_sram0.mem[(MB_DMA_DST >> 2) + 3] !== 32'h4444_4444) begin
+                errors = errors + 1;
+                $display("FAIL [%0s] DMA dst buffer wrong: %h %h %h %h", tag,
+                         dut.u_sram0.mem[MB_DMA_DST >> 2], dut.u_sram0.mem[(MB_DMA_DST >> 2) + 1],
+                         dut.u_sram0.mem[(MB_DMA_DST >> 2) + 2], dut.u_sram0.mem[(MB_DMA_DST >> 2) + 3]);
             end
             checks = checks + 1;
             if (cfg_locked_o !== 1'b1 || secure_boot_en_o !== 1'b1 ||
@@ -199,6 +215,12 @@ module tb_soc_top;
             dut.u_sram0.mem[MB_ERR_DATA >> 2] = 32'h0;
             dut.u_sram0.mem[MB_IRQ_GPIO >> 2] = 32'h0;
             dut.u_sram0.mem[MB_FAULT_PC >> 2] = 32'h0;
+            dut.u_sram0.mem[MB_DMA_ST >> 2] = 32'h0;
+            dut.u_sram0.mem[MB_DMA_WORDS >> 2] = 32'h0;
+            dut.u_sram0.mem[MB_DMA_DST >> 2] = 32'h0;
+            dut.u_sram0.mem[(MB_DMA_DST >> 2) + 1] = 32'h0;
+            dut.u_sram0.mem[(MB_DMA_DST >> 2) + 2] = 32'h0;
+            dut.u_sram0.mem[(MB_DMA_DST >> 2) + 3] = 32'h0;
         end
     endtask
 
@@ -231,9 +253,9 @@ module tb_soc_top;
             $display("FAIL [cold boot] timer_irq_o never asserted during firmware timer test");
         end
         checks = checks + 1;
-        if (eoi_rises < 4) begin
+        if (eoi_rises < 5) begin
             errors = errors + 1;
-            $display("FAIL [cold boot] CPU handler EOI rises=%0d exp >=4 (timer+uart+buserr+gpio)", eoi_rises);
+            $display("FAIL [cold boot] CPU handler EOI rises=%0d exp >=5 (timer+uart+buserr+gpio+dma)", eoi_rises);
         end
 
         // ---- warm reset: policy must stay locked --------------------------
@@ -265,9 +287,9 @@ module tb_soc_top;
             $display("FAIL [warm reboot] timer did not expire/IRQ after reboot");
         end
         checks = checks + 1;
-        if (eoi_rises < eoi_before + 4) begin
+        if (eoi_rises < eoi_before + 5) begin
             errors = errors + 1;
-            $display("FAIL [warm reboot] handler EOI rises=%0d exp >=%0d", eoi_rises, eoi_before + 4);
+            $display("FAIL [warm reboot] handler EOI rises=%0d exp >=%0d", eoi_rises, eoi_before + 5);
         end
 
         // ---- POR: lock clears, firmware programs afresh -------------------
@@ -289,9 +311,9 @@ module tb_soc_top;
         check_mailbox_and_pins("POR reboot");
         check_uart_stream(uart_base, "POR reboot");
         checks = checks + 1;
-        if (eoi_rises < eoi_before + 4) begin
+        if (eoi_rises < eoi_before + 5) begin
             errors = errors + 1;
-            $display("FAIL [POR reboot] handler EOI rises=%0d exp >=%0d", eoi_rises, eoi_before + 4);
+            $display("FAIL [POR reboot] handler EOI rises=%0d exp >=%0d", eoi_rises, eoi_before + 5);
         end
 
         if (errors == 0)

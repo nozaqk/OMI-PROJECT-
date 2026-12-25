@@ -9,6 +9,8 @@
 #   make sim-serial  Phase 7: bit-level UART TX/RX loopback test
 #   make sim-gpio    Phase 8: GPIO slave unit test
 #   make sim-adapter Phase 9: PicoRV32 AXI adapter (precise bus errors)
+#   make sim-arbiter Phase 10: 2-to-1 AXI-Lite arbiter test
+#   make sim-dma     Phase 10: DMA copy engine test
 #   make sim-soc     Phase 3+4: full SoC (ROM boots app on PicoRV32)
 #   make all         run everything
 #   make firmware    regenerate tb/firmware/{soc_demo,boot_rom}.hex
@@ -33,9 +35,10 @@ P6_RTL   := rtl/phase6/omi_bus_err_mon.v
 P7_RTL   := rtl/phase7/omi_uart_tx.v rtl/phase7/omi_uart_rx.v
 P8_RTL   := rtl/phase8/omi_gpio_axi_lite.v
 P9_RTL   := rtl/phase9/omi_picorv32_axi_adapter.v
+P10_RTL  := rtl/phase10/omi_axi_lite_arbiter2.v rtl/phase10/omi_dma_axi_lite.v
 P3_RTL   := rtl/phase3/omi_soc_top.v third_party/picorv32/picorv32.v
 
-all: sim-dec sim-ic sim-sec sim-periph sim-intc sim-errmon sim-serial sim-gpio sim-adapter sim-soc
+all: sim-dec sim-ic sim-sec sim-periph sim-intc sim-errmon sim-serial sim-gpio sim-adapter sim-arbiter sim-dma sim-soc
 
 $(BUILD):
 	mkdir -p $(BUILD)
@@ -95,9 +98,21 @@ sim-adapter: $(BUILD)
 	$(VVP) $(BUILD)/tb_picorv32_adapter.vvp | tee $(BUILD)/adapter.log
 	@grep -q "TEST PASSED" $(BUILD)/adapter.log
 
+sim-arbiter: $(BUILD)
+	$(IVERILOG) $(FLAGS) -o $(BUILD)/tb_axi_lite_arbiter2.vvp \
+		$(P10_RTL) tb/tb_axi_lite_arbiter2.v
+	$(VVP) $(BUILD)/tb_axi_lite_arbiter2.vvp | tee $(BUILD)/arbiter.log
+	@grep -q "TEST PASSED" $(BUILD)/arbiter.log
+
+sim-dma: $(BUILD)
+	$(IVERILOG) $(FLAGS) -o $(BUILD)/tb_dma.vvp \
+		$(P10_RTL) tb/tb_dma.v
+	$(VVP) $(BUILD)/tb_dma.vvp | tee $(BUILD)/dma.log
+	@grep -q "TEST PASSED" $(BUILD)/dma.log
+
 sim-soc: firmware $(BUILD)
 	$(IVERILOG) $(FLAGS) -o $(BUILD)/tb_soc_top.vvp \
-		$(P1_RTL) $(P2_RTL) $(P4_RTL) $(P5_RTL) $(P6_RTL) $(P7_RTL) $(P8_RTL) $(P9_RTL) $(P3_RTL) tb/tb_soc_top.v
+		$(P1_RTL) $(P2_RTL) $(P4_RTL) $(P5_RTL) $(P6_RTL) $(P7_RTL) $(P8_RTL) $(P9_RTL) $(P10_RTL) $(P3_RTL) tb/tb_soc_top.v
 	$(VVP) $(BUILD)/tb_soc_top.vvp | tee $(BUILD)/soc.log
 	@grep -q "TEST PASSED" $(BUILD)/soc.log
 
@@ -107,4 +122,4 @@ firmware:
 clean:
 	rm -rf $(BUILD)
 
-.PHONY: all sim-dec sim-ic sim-sec sim-periph sim-intc sim-errmon sim-serial sim-gpio sim-adapter sim-soc firmware clean
+.PHONY: all sim-dec sim-ic sim-sec sim-periph sim-intc sim-errmon sim-serial sim-gpio sim-adapter sim-arbiter sim-dma sim-soc firmware clean
