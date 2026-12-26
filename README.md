@@ -54,6 +54,13 @@ OMI is a small RISC-V SoC built one verified module at a time:
   and DONE/RX_VALID/IRQ status (CPU IRQ8 via INTC). Modes 0/2/3 and
   both bit orders are verified byte-exact against a behavioral SPI
   slave; the SoC TB loopbacks MOSI->MISO.
+- **Phase 12 — INTC priorities + claim/complete:** per-source `PRIOi`
+  registers (0 = unclaimable) and a PLIC-style `CLAIM` register: reading
+  it returns the highest-priority pending source (id+1, ties to the
+  lowest index) and marks it in-service, dropping its PENDING bit and
+  IRQ line until firmware completes it by writing the id back. The demo
+  handler claims at entry (id in mb[18]) and completes before `retirq`;
+  existing q1-mask dispatch is unchanged.
 
 Design rationale, address map, and limitations: see
 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
@@ -66,7 +73,7 @@ make sim-dec      # Phase 1 decoder only
 make sim-ic       # Phase 1 interconnect + SRAM
 make sim-sec      # Phase 2 security block
 make sim-periph   # Phase 4 ROM/UART/timer peripherals
-make sim-intc     # Phase 5 interrupt controller
+make sim-intc     # Phase 5/12 interrupt controller (levels, priorities, claim/complete)
 make sim-errmon   # Phase 6 bus error monitor
 make sim-serial   # Phase 7 bit-level UART TX/RX loopback
 make sim-gpio     # Phase 8 GPIO slave

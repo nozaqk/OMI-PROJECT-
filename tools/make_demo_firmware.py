@@ -236,6 +236,16 @@ def build_app():
     a.li(2, 31)
     a.sw(2, 9, 4)                                            # INTC ENABLE = timer|uart|gpio|dma|spi
     a.li(2, 1)
+    a.sw(2, 9, 24)                                           # PRIO0 timer=1
+    a.li(2, 2)
+    a.sw(2, 9, 28)                                           # PRIO1 uart=2
+    a.li(2, 3)
+    a.sw(2, 9, 32)                                           # PRIO2 gpio=3
+    a.li(2, 4)
+    a.sw(2, 9, 36)                                           # PRIO3 dma=4
+    a.li(2, 5)
+    a.sw(2, 9, 40)                                           # PRIO4 spi=5
+    a.li(2, 1)
     a.sw(2, 9, 0)                                            # INTC CTRL global on
     a.li(2, 0xFFFFFE03)   # unmask CPU bits 2,3,4,6,7,8 (buserr, timer, uart, gpio, dma, spi)
     a.maskirq(0, 2)                                          # CPU unmask bits 2,3,4,6,7,8
@@ -352,6 +362,10 @@ def build_handler():
     a.li(2, 0x0000_3000)                                     # scratch
     for i, r in enumerate((3, 4, 5, 6, 7, 8, 9, 10, 11)):
         a.sw(r, 2, i * 4)
+    a.li(2, INTC_BASE)
+    a.lw(11, 2, 20)                                          # CLAIM -> x11 (0 if none/buserr-only)
+    a.li(2, 0x0000_2000)
+    a.sw(11, 2, 72)                                          # mb[18] = claimed id
     a.andi(5, 1, 8)                                          # timer bit3?
     a.beq(5, 0, "no_timer")
     a.li(2, TIMER_BASE)
@@ -420,6 +434,8 @@ def build_handler():
     a.li(2, 0x0000_2000)
     a.sw(5, 2, 40)                                           # mb[10] = error data
     a.label("done")
+    a.li(2, INTC_BASE)
+    a.sw(11, 2, 20)                                          # COMPLETE claimed id (no-op if 0)
     a.li(2, 0x0000_3000)
     for i, r in enumerate((3, 4, 5, 6, 7, 8, 9, 10, 11)):
         a.lw(r, 2, i * 4)

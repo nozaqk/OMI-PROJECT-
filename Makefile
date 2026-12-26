@@ -4,7 +4,7 @@
 #   make sim-ic      Phase 1: bus interconnect + SRAM integration test
 #   make sim-sec     Phase 2: security register block test
 #   make sim-periph  Phase 4: ROM + UART + timer peripheral tests
-#   make sim-intc    Phase 5: interrupt controller unit test
+#   make sim-intc    Phase 5/12: interrupt controller (levels + priority/claim-complete)
 #   make sim-errmon  Phase 6: bus error monitor unit test
 #   make sim-serial  Phase 7: bit-level UART TX/RX loopback test
 #   make sim-gpio    Phase 8: GPIO slave unit test

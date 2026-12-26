@@ -7,6 +7,9 @@
 //   * per-source ENABLE gating of PENDING and irq_o
 //   * GLOBAL_EN gating of irq_o (PENDING stays visible with gate closed)
 //   * VERSION read, RO/hole/misaligned write+read rejection
+//   * Phase 12: PRIO regs (reset 0 = unclaimable), CLAIM picks highest
+//     priority (tie -> lowest index), in-service masking of PENDING/
+//     irq_o, COMPLETE release, bad-id no-op, CLAIM=0 when none/prio=0
 //   * EOI_COUNT: counts rising-edge events only (level held = 1 event),
 //     either source bit counts, falling/re-assert cycles do not recount
 //============================================================================
@@ -200,6 +203,52 @@ module tb_intc;
         @(negedge clk); eoi_i = 2'b00;
         repeat (2) @(posedge clk);
         check_read(BASE + 32'h10, 32'd3, OKAY);
+
+        // ---- Phase 12: priority + claim/complete (NUM_IRQ=2 here) ----
+        // state now: ENABLE=3, GLOBAL_EN=0, irq_i=2'b10 (set below explicitly)
+        check_read(BASE + 32'h18, 32'h0000_0000, OKAY);       // PRIO0 resets 0
+        check_read(BASE + 32'h1C, 32'h0000_0000, OKAY);       // PRIO1 resets 0
+        @(negedge clk); irq_i = 2'b11;
+        repeat (2) @(posedge clk); @(negedge clk);
+        check_read(BASE + 32'h14, 32'h0000_0000, OKAY);       // CLAIM=0: prio 0 never selected
+        check_val(pending_o === 2'b11, "claim=0 does not mark in-service");
+        check_write(BASE + 32'h18, 32'h0000_0001, OKAY);      // PRIO0=1
+        check_write(BASE + 32'h1C, 32'h0000_0009, OKAY);      // PRIO1=9
+        check_read(BASE + 32'h1C, 32'h0000_0009, OKAY);       // PRIO1 readback
+        check_read(BASE + 32'h14, 32'h0000_0002, OKAY);       // CLAIM -> source1 (id 2)
+        repeat (2) @(posedge clk); @(negedge clk);
+        check_val(pending_o === 2'b01, "claimed source masked from pending_o");
+        check_read(BASE + 32'h08, 32'h0000_0001, OKAY);       // PENDING reg agrees
+        check_read(BASE + 32'h14, 32'h0000_0001, OKAY);       // CLAIM -> source0 next
+        repeat (2) @(posedge clk); @(negedge clk);
+        check_val(pending_o === 2'b00, "both claimed: pending empty");
+        check_write(BASE + 32'h14, 32'h0000_0002, OKAY);      // COMPLETE id2
+        repeat (2) @(posedge clk); @(negedge clk);
+        check_val(pending_o === 2'b10, "complete(2) re-pends source1");
+        check_write(BASE + 32'h14, 32'h0000_0001, OKAY);      // COMPLETE id1
+        repeat (2) @(posedge clk); @(negedge clk);
+        check_val(pending_o === 2'b11, "complete(1) re-pends source0");
+        check_write(BASE + 32'h18, 32'h0000_0001, OKAY);      // PRIO0=1 (already)
+        check_write(BASE + 32'h1C, 32'h0000_0001, OKAY);      // PRIO1=1 (tie)
+        check_read(BASE + 32'h14, 32'h0000_0001, OKAY);       // tie -> lowest index
+        check_write(BASE + 32'h14, 32'h0000_0001, OKAY);      // COMPLETE id1
+        repeat (2) @(posedge clk); @(negedge clk);
+        // in-service masking of irq_o lines with the global gate open
+        check_write(BASE + 32'h1C, 32'h0000_0009, OKAY);      // PRIO1=9 again
+        check_write(BASE + 32'h00, 32'h0000_0001, OKAY);      // GLOBAL_EN=1
+        repeat (2) @(posedge clk); @(negedge clk);
+        check_val(irq_o === 2'b11, "both lines asserted through gate");
+        check_read(BASE + 32'h14, 32'h0000_0002, OKAY);       // CLAIM -> source1
+        repeat (2) @(posedge clk); @(negedge clk);
+        check_val(irq_o === 2'b01, "claimed line drops while in-service");
+        check_write(BASE + 32'h14, 32'h0000_0002, OKAY);      // COMPLETE id2
+        repeat (2) @(posedge clk); @(negedge clk);
+        check_val(irq_o === 2'b11, "complete re-asserts line");
+        check_write(BASE + 32'h14, 32'h0000_0007, OKAY);      // COMPLETE bad id: no-op OKAY
+        repeat (2) @(posedge clk); @(negedge clk);
+        check_val(pending_o === 2'b11, "bad complete id changes nothing");
+        check_write(BASE + 32'h20, 32'h0000_0001, SLVERR);    // PRIO2 doesn't exist (NUM_IRQ=2)
+        check_read(BASE + 32'h20, 32'h0, SLVERR);
 
         if (errors == 0)
             $display("TEST PASSED (%0d checks)", checks);

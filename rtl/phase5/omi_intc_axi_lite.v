@@ -6,13 +6,23 @@
 // Aggregates level-sensitive peripheral IRQ sources behind per-source
 // enables and a global enable, producing one gated level line per source
 // for the CPU (PicoRV32 irq[3] = source 0 = timer, irq[4] = source 1 =
-// UART RX in the OMI top level).  There is no priority encoder and no
-// claim/complete register pair in v0.1: the handler reads the CPU q1
-// pending mask (PicoRV32 has a built-in pending register) to find which
-// sources fired, services them (clearing the source itself, e.g. timer
-// STATUS read / UART DATA read), and returns with retirq.  If a source is
-// still asserted when the handler returns, the CPU simply re-enters -
-// which is why handlers MUST clear their source.
+// UART RX, irq[6] = source 2 = GPIO, irq[7] = source 3 = DMA,
+// irq[8] = source 4 = SPI in the OMI top level).  The handler reads the
+// CPU q1 pending mask (PicoRV32 has a built-in pending register) to find
+// which sources fired, services them (clearing the source itself, e.g.
+// timer STATUS read / UART DATA read), and returns with retirq.  If a
+// source is still asserted when the handler returns, the CPU simply
+// re-enters - which is why handlers MUST clear their source.
+//
+// Phase 12 adds PLIC-style priority + claim/complete (back-compatible:
+// priorities reset to 0 = unclaimable, and the q1 flow above is
+// unchanged): PRIOi registers give per-source priority (higher wins,
+// ties go to the lowest index, 0 = never selected by CLAIM).  Reading
+// CLAIM returns (highest-priority pending & enabled & not-in-service
+// source index + 1), or 0 if none, and marks that source in-service:
+// its PENDING bit and irq_o line drop until firmware writes the same
+// id to CLAIM (COMPLETE).  CLAIM operates regardless of GLOBAL_EN
+// (like PENDING); completing an id that is not in service is a no-op.
 //
 // Register map (byte offsets from BASE_ADDR, 32-bit):
 //   0x00 CTRL       [0] GLOBAL_EN RW (0 at reset: all outputs gated off)
@@ -23,11 +33,15 @@
 //   0x0C VERSION    RO: 32'h494E_5443 ("INTC")
 //   0x10 EOI_COUNT  RO: count of EOI rising-edge events seen (diagnostic;
 //                   increments once per cycle in which any eoi_i bit rises)
+//   0x14 CLAIM      R: claim highest-priority pending source (id+1, or 0),
+//                   marking it in-service.  W: COMPLETE (write id back to
+//                   release the in-service mark).
+//   0x18..0x18+4*(NUM_IRQ-1) PRIOi RW: priority of source i (0 at reset)
 //   others/misaligned: SLVERR.  Writes to RO regs: SLVERR.
 //
 // Outputs:
 //   irq_o[NUM_IRQ-1:0]    = GLOBAL_EN ? PENDING : 0   (per-source lines)
-//   pending_o[NUM_IRQ-1:0] = PENDING (same gating as the register)
+//   pending_o[NUM_IRQ-1:0] = PENDING = irq_i & ENABLE & ~in_service
 //
 // EOI input: the CPU asserts eoi (per source bit) for the whole duration
 // of the handler.  This block only edge-counts it for observability; it
@@ -87,10 +101,34 @@ module omi_intc_axi_lite #(
     reg [DATA_W-1:0]     enable_q;
     reg [31:0]           eoi_count_q;
     reg [NUM_IRQ-1:0]    eoi_prev_q;
+    reg [NUM_IRQ*32-1:0] prio_flat_q;        // PRIOi packed, i*32 +: 32
+    reg [NUM_IRQ-1:0]    in_service_q;
 
-    wire [NUM_IRQ-1:0] pending = irq_i & enable_q[NUM_IRQ-1:0];
+    wire [NUM_IRQ-1:0] pending = irq_i & enable_q[NUM_IRQ-1:0] & ~in_service_q;
     assign pending_o = pending;
     assign irq_o     = global_en_q ? pending : {NUM_IRQ{1'b0}};
+
+    // CLAIM candidate: highest PRIO (nonzero) among pending; lowest index on ties
+    localparam [31:0] PRIO_END = 32'h18 + NUM_IRQ*4;
+    reg [31:0] claim_id_c;
+    reg        claim_valid_c;
+    reg [31:0] best_prio_c;
+    reg [31:0] best_idx_c;
+    integer ci;
+    always @* begin
+        claim_valid_c = 1'b0;
+        claim_id_c    = 32'h0;
+        best_prio_c   = 32'h0;
+        best_idx_c    = 32'h0;
+        for (ci = 0; ci < NUM_IRQ; ci = ci + 1) begin
+            if (pending[ci] && (prio_flat_q[ci*32 +: 32] > best_prio_c)) begin
+                best_prio_c   = prio_flat_q[ci*32 +: 32];
+                best_idx_c    = ci;
+                claim_valid_c = 1'b1;
+                claim_id_c    = ci + 1;
+            end
+        end
+    end
 
     // --------------------------------------------------------- write chan
     localparam [1:0] W_COLLECT = 2'd0, W_RESP = 2'd1;
@@ -113,6 +151,9 @@ module omi_intc_axi_lite #(
     wire [DATA_W/8-1:0]  commit_strb = w_accept  ? s_wstrb  : wr_strb_q;
     wire [ADDR_W-1:0]    commit_off  = commit_addr - BASE_ADDR;
 
+    wire prio_wr_sel = (commit_off >= 32'h18) && (commit_off < PRIO_END);
+    wire [31:0] prio_wr_idx = (commit_off - 32'h18) >> 2;
+
     reg wr_err;
     always @* begin
         wr_err = 1'b0;
@@ -120,8 +161,8 @@ module omi_intc_axi_lite #(
             wr_err = 1'b1;
         else begin
             case (commit_off)
-                32'h00, 32'h04: begin end               // CTRL / ENABLE
-                default: wr_err = 1'b1;                 // RO regs and holes
+                32'h00, 32'h04, 32'h14: begin end       // CTRL / ENABLE / COMPLETE
+                default: if (!prio_wr_sel) wr_err = 1'b1;
             endcase
         end
     end
@@ -166,6 +207,7 @@ module omi_intc_axi_lite #(
     assign s_arready = (r_state_q == R_IDLE);
     wire ar_accept = s_arvalid && s_arready;
     wire [ADDR_W-1:0] rd_off = rd_addr_q - BASE_ADDR;
+    wire              rd_hs  = s_rvalid && s_rready;
 
     reg [DATA_W-1:0] rd_data;
     reg [1:0]        rd_resp;
@@ -177,7 +219,12 @@ module omi_intc_axi_lite #(
             32'h08: rd_data = {{(DATA_W-NUM_IRQ){1'b0}}, pending};
             32'h0C: rd_data = VERSION;
             32'h10: rd_data = eoi_count_q;
-            default: begin rd_data = {DATA_W{1'b0}}; rd_resp = RESP_SLVERR; end
+            32'h14: rd_data = claim_id_c;
+            default: begin
+                if ((rd_off >= 32'h18) && (rd_off < PRIO_END))
+                    rd_data = prio_flat_q[((rd_off - 32'h18) >> 2)*32 +: 32];
+                else begin rd_data = {DATA_W{1'b0}}; rd_resp = RESP_SLVERR; end
+            end
         endcase
         if (rd_addr_q[1:0] != 2'b00) begin
             rd_data = {DATA_W{1'b0}};
@@ -209,11 +256,16 @@ module omi_intc_axi_lite #(
     integer b;
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
-            global_en_q <= 1'b0;
-            enable_q    <= {DATA_W{1'b0}};
-            eoi_count_q <= 32'd0;
-            eoi_prev_q  <= {NUM_IRQ{1'b0}};
+            global_en_q  <= 1'b0;
+            enable_q     <= {DATA_W{1'b0}};
+            eoi_count_q  <= 32'd0;
+            eoi_prev_q   <= {NUM_IRQ{1'b0}};
+            prio_flat_q  <= {NUM_IRQ*32{1'b0}};
+            in_service_q <= {NUM_IRQ{1'b0}};
         end else begin
+            // CLAIM read side effect: mark the claimed source in-service
+            if ((r_state_q == 1'd1) && rd_hs && (rd_off == 32'h14) && claim_valid_c)
+                in_service_q[best_idx_c] <= 1'b1;
             // EOI rising-edge event counter (diagnostic)
             eoi_prev_q <= eoi_i;
             if (|(eoi_i & ~eoi_prev_q))
@@ -226,7 +278,13 @@ module omi_intc_axi_lite #(
                     32'h04: for (b = 0; b < 4; b = b + 1)
                         if (commit_strb[b])
                             enable_q[b*8 +: 8] <= commit_data[b*8 +: 8];
-                    default: begin end
+                    32'h14: if (commit_strb[0] && (commit_data >= 32'd1) &&
+                                (commit_data <= NUM_IRQ))
+                        in_service_q[commit_data - 1] <= 1'b0;   // COMPLETE
+                    default: if (prio_wr_sel)
+                        for (b = 0; b < 4; b = b + 1)
+                            if (commit_strb[b])
+                                prio_flat_q[prio_wr_idx*32 + b*8 +: 8] <= commit_data[b*8 +: 8];
                 endcase
             end
         end

@@ -8,13 +8,14 @@ OMI is a small RISC-V SoC built in verified phases:
 | 2 | Lockable security register block (`omi_sec_ctrl`) | `tb/tb_sec_ctrl.v` (59 checks) |
 | 3 | Top level: PicoRV32 CPU + bus + security block, demo firmware | `tb/tb_soc_top.v` (end-to-end, see Phase 5 row) |
 | 4 | Boot ROM slave + UART + timer; top level grown to 5 slaves, ROM boot flow | `tb/tb_phase4_peripherals.v` (41 checks), `tb/tb_soc_top.v` (18 end-to-end checks across cold/warm/POR boots) |
-| 5 | Interrupt controller (INTC) + PicoRV32 IRQ path; handler in ROM | `tb/tb_intc.v` (25 checks), `tb/tb_soc_top.v` (21 end-to-end checks across cold/warm/POR boots) |
+| 5 | Interrupt controller (INTC) + PicoRV32 IRQ path; handler in ROM | `tb/tb_intc.v` (56 checks incl. Phase 12 priorities/claim-complete), `tb/tb_soc_top.v` (21 end-to-end checks across cold/warm/POR boots) |
 | 6 | Bus error monitor (ERRLOG snoop) → CPU IRQ bit 5 | `tb/tb_bus_err_mon.v` (26 checks), `tb/tb_soc_top.v` (21 end-to-end checks; deliberate locked write serviced via IRQ) |
 | 7 | Bit-level UART TX/RX (8N1, 16x oversampling) behind the byte interface | `tb/tb_uart_serial.v` (28 checks), `tb/tb_soc_top.v` (21 checks; SERIAL loopback TX->RX) |
 | 8 | GPIO slave (8 pins, edge IRQ via INTC bit 6) | `tb/tb_gpio.v` (44 checks), `tb/tb_soc_top.v` (21 checks; GPIO pin loopback) |
 | 9 | Precise bus-error trap (OMI AXI adapter, CPU IRQ2) | `tb/tb_picorv32_adapter.v` (14 checks), `tb/tb_soc_top.v` (21 checks; mb[12]=fault PC+4) |
 | 10 | DMA copy engine + 2-to-1 AXI arbiter (CPU IRQ7) | `tb/tb_dma.v` (49 checks), `tb/tb_axi_lite_arbiter2.v` (9 checks), `tb/tb_soc_top.v` (24 checks) |
 | 11 | SPI master (modes 0-3 selectable, MSB/LSB, CPU IRQ8) | `tb/tb_spi_master.v` (53 checks), `tb/tb_soc_top.v` (24 checks; MOSI->MISO loopback) |
+| 12 | INTC priorities + PLIC-style claim/complete | `tb/tb_intc.v` (56 checks; +31 for PRIO/CLAIM), `tb/tb_soc_top.v` (24 checks; handler claims/completes, mb[18]=5 for SPI) |
 
 ## Why AXI4-Lite (not full AXI4)
 
@@ -42,7 +43,7 @@ the same slave ports — the slaves already speak a clean channel protocol.
 - Slaves must accept AW and W independently (standard AXI-Lite practice);
   both OMI slaves do, and the Phase 2 TB tests W-before-AW directly.
 
-## Address map (v0.7)
+## Address map (v0.8)
 
 | Address | Size | Slave |
 |---------|------|-------|
@@ -128,9 +129,16 @@ programming; `tools/make_demo_firmware.py` generates both images.
   (BUSY/DONE W1C/RX_VALID/IRQ_PENDING), `VERSION`. One active-low CS,
   8-bit frames; level IRQ (DONE & IRQ_EN) via INTC local source 4 ->
   CPU `irq[8]`.
-- **INTC** (`omi_intc_axi_lite`, Phase 5): `CTRL` (GLOBAL_EN), `ENABLE`
-  (per-source mask), `PENDING` (live sources & ENABLE), `VERSION`,
-  `EOI_COUNT` (diagnostic rising-edge counter). Level-sensitive gated
+- **INTC** (`omi_intc_axi_lite`, Phase 5; priorities Phase 12): `CTRL`
+  (GLOBAL_EN), `ENABLE` (per-source mask), `PENDING` (live sources &
+  ENABLE & not-in-service), `VERSION`, `EOI_COUNT` (diagnostic
+  rising-edge counter), `CLAIM` at +0x14 (read: highest-priority
+  pending & enabled & not-in-service source id+1, 0 if none — ties to
+  the lowest index, priority 0 never selected — and marks it
+  in-service, dropping its PENDING bit/IRQ line; write: COMPLETE,
+  releases the in-service source named by the id; unknown ids are
+  no-ops), and `PRIOi` at +0x18.. (per-source priority, 0 at reset).
+  CLAIM works regardless of GLOBAL_EN, like PENDING. Level-sensitive gated
   outputs feed CPU `irq[3]` (timer), `irq[4]` (UART RX), `irq[6]`
   (GPIO, Phase 8), `irq[7]` (DMA, Phase 10) and `irq[8]` (SPI,
   Phase 11). The handler
@@ -232,9 +240,8 @@ The block is a policy store for the root of trust. Intended boot flow:
   flight; DATA/START while BUSY -> SLVERR). GPIO has no
   glitch filtering beyond the 2-flop synchronizer (single-cycle input
   pulses may or may not be captured) and rising-edge-only IRQ capture.
-  INTC
-  has no priorities (handler checks q1 bits in fixed order) and EOI is
-  diagnostic only. Serial RX framing errors are pulsed out of
+  INTC priorities are static per-source values (no per-context
+  threshold or preemption registers) and EOI is diagnostic only. Serial RX framing errors are pulsed out of
   `omi_uart_rx` but not yet recorded in a UART status register. Bus
   traps are precise for data accesses; instruction-fetch faults are
   logged/raised but complete with word 0 (see Phase 9 bullet).
@@ -242,13 +249,12 @@ The block is a policy store for the root of trust. Intended boot flow:
   elaboration is clean (no latches). No timing sign-off, CDC, or formal
   protocol proofs are claimed.
 
-## Next steps (suggested Phase 12+)
+## Next steps (suggested Phase 13+)
 
 1. Fetch-precise bus errors (today data faults trap precisely; fetch
    faults complete with word 0; the native core interface cannot
    distinguish fetch from data reads without core changes) and/or an
    exception entry that can skip/emulate the faulting load.
-2. INTC priorities/claim-complete semantics if source count grows.
-4. AXI protocol formal checks (SVA) or a cocotb randomized bus test.
-5. Block-RAM SRAM variant and a synthesis/timing pass with a full
+2. AXI protocol formal checks (SVA) or a cocotb randomized bus test.
+3. Block-RAM SRAM variant and a synthesis/timing pass with a full
    Yosys/ABC or vendor flow.
