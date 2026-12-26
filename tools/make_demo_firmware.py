@@ -35,6 +35,7 @@ ERRLOG_BASE = 0x1000_4000
 GPIO_BASE = 0x1000_5000
 DMA_BASE = 0x1000_6000
 SPI_BASE = 0x1000_7000
+WDT_BASE = 0x1000_8000
 HANDLER_ROM_OFF = 0x800        # IRQ handler offset inside the ROM
 SEC_BASE = 0x1000_0000
 
@@ -233,8 +234,8 @@ def build_app():
 
     # ---- interrupt test (Phase 5): INTC + CPU IRQ (timer bit3, uart bit4)
     a.li(9, INTC_BASE)                                       # x9 = INTC
-    a.li(2, 31)
-    a.sw(2, 9, 4)                                            # INTC ENABLE = timer|uart|gpio|dma|spi
+    a.li(2, 63)
+    a.sw(2, 9, 4)                                            # INTC ENABLE = timer|uart|gpio|dma|spi|wdt
     a.li(2, 1)
     a.sw(2, 9, 24)                                           # PRIO0 timer=1
     a.li(2, 2)
@@ -245,9 +246,11 @@ def build_app():
     a.sw(2, 9, 36)                                           # PRIO3 dma=4
     a.li(2, 5)
     a.sw(2, 9, 40)                                           # PRIO4 spi=5
+    a.li(2, 6)
+    a.sw(2, 9, 44)                                           # PRIO5 wdt=6
     a.li(2, 1)
     a.sw(2, 9, 0)                                            # INTC CTRL global on
-    a.li(2, 0xFFFFFE03)   # unmask CPU bits 2,3,4,6,7,8 (buserr, timer, uart, gpio, dma, spi)
+    a.li(2, 0xFFFFFC03)   # unmask CPU bits 2,3,4,6,7,8,9 (buserr, timer, uart, gpio, dma, spi, wdt)
     a.maskirq(0, 2)                                          # CPU unmask bits 2,3,4,6,7,8
     a.lw(8, 6, 0)                                            # drain stale loopback RX (e.g. 'M')
     a.li(2, 1)
@@ -327,6 +330,25 @@ def build_app():
     a.label("irq_poll_s")
     a.lw(8, 4, 64)
     a.beq(8, 0, "irq_poll_s")                                # mb[16] = handler-read SPI RX byte
+    # ---- watchdog test (Phase 13): expiry -> IRQ9 -> handler; kick; expire again
+    a.li(11, WDT_BASE)                                       # x11 = WDT
+    a.li(2, 2048)
+    a.sw(2, 11, 12)                                          # LOAD=2048 clocks
+    a.li(2, 3)
+    a.sw(2, 11, 0)                                           # CTRL EN|IRQ_EN
+    a.label("irq_poll_w1")
+    a.lw(8, 4, 80)
+    a.beq(8, 0, "irq_poll_w1")                               # mb[20] = handler wdt count
+    a.li(2, 1)
+    a.sw(2, 11, 16)                                          # KICK (re-arm)
+    a.label("irq_poll_w2")
+    a.lw(8, 4, 80)
+    a.li(2, 2)
+    a.bne(8, 2, "irq_poll_w2")
+    a.li(2, 0)
+    a.sw(2, 11, 0)                                           # CTRL=0 disable
+    a.lw(2, 11, 20)                                          # VERSION
+    a.sw(2, 4, 84)                                           # mb[21] = wdt version
     a.li(2, 0xFFFFFFFF)
     a.maskirq(0, 2)                                          # CPU mask all again
     a.li(2, 0)
@@ -405,7 +427,7 @@ def build_handler():
     a.sw(6, 2, 16)                                           # STATUS W1C clear DONE|ERROR
     a.label("chk_spi")
     a.andi(5, 1, 256)                                        # spi bit8?
-    a.beq(5, 0, "chk_err")
+    a.beq(5, 0, "chk_wdt")
     a.li(2, SPI_BASE)
     a.lw(5, 2, 8)                                            # DATA (rx byte; clears RX_VALID)
     a.li(2, 0x0000_2000)
@@ -417,6 +439,16 @@ def build_handler():
     a.li(2, SPI_BASE)
     a.li(6, 2)
     a.sw(6, 2, 12)                                           # STATUS W1C DONE
+    a.label("chk_wdt")
+    a.andi(5, 1, 512)                                        # wdt bit9?
+    a.beq(5, 0, "chk_err")
+    a.li(2, WDT_BASE)
+    a.lw(5, 2, 4)                                            # STATUS (read clears EXPIRED)
+    a.li(2, 0x0000_2000)
+    a.sw(5, 2, 76)                                           # mb[19] = wdt status
+    a.lw(5, 2, 80)
+    a.addi(5, 5, 1)
+    a.sw(5, 2, 80)                                           # mb[20]++ (wdt IRQ count)
     a.label("chk_err")
     a.andi(5, 1, 4)                                          # precise bus-error bit2?
     a.beq(5, 0, "done")

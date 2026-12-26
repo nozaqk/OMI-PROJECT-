@@ -12,6 +12,7 @@
 #   make sim-arbiter Phase 10: 2-to-1 AXI-Lite arbiter test
 #   make sim-dma     Phase 10: DMA copy engine test
 #   make sim-spi     Phase 11: SPI master test (modes 0/2/3, MSB/LSB)
+#   make sim-wdt     Phase 13: watchdog timer test
 #   make sim-soc     Phase 3+4: full SoC (ROM boots app on PicoRV32)
 #   make all         run everything
 #   make firmware    regenerate tb/firmware/{soc_demo,boot_rom}.hex
@@ -38,9 +39,10 @@ P8_RTL   := rtl/phase8/omi_gpio_axi_lite.v
 P9_RTL   := rtl/phase9/omi_picorv32_axi_adapter.v
 P10_RTL  := rtl/phase10/omi_axi_lite_arbiter2.v rtl/phase10/omi_dma_axi_lite.v
 P11_RTL  := rtl/phase11/omi_spi_master_axi_lite.v
+P13_RTL  := rtl/phase13/omi_wdt_axi_lite.v
 P3_RTL   := rtl/phase3/omi_soc_top.v third_party/picorv32/picorv32.v
 
-all: sim-dec sim-ic sim-sec sim-periph sim-intc sim-errmon sim-serial sim-gpio sim-adapter sim-arbiter sim-dma sim-spi sim-soc
+all: sim-dec sim-ic sim-sec sim-periph sim-intc sim-errmon sim-serial sim-gpio sim-adapter sim-arbiter sim-dma sim-spi sim-wdt sim-soc
 
 $(BUILD):
 	mkdir -p $(BUILD)
@@ -118,9 +120,15 @@ sim-spi: $(BUILD)
 	$(VVP) $(BUILD)/tb_spi_master.vvp | tee $(BUILD)/spi.log
 	@grep -q "TEST PASSED" $(BUILD)/spi.log
 
+sim-wdt: $(BUILD)
+	$(IVERILOG) $(FLAGS) -o $(BUILD)/tb_wdt.vvp \
+		$(P13_RTL) tb/tb_wdt.v
+	$(VVP) $(BUILD)/tb_wdt.vvp | tee $(BUILD)/wdt.log
+	@grep -q "TEST PASSED" $(BUILD)/wdt.log
+
 sim-soc: firmware $(BUILD)
 	$(IVERILOG) $(FLAGS) -o $(BUILD)/tb_soc_top.vvp \
-		$(P1_RTL) $(P2_RTL) $(P4_RTL) $(P5_RTL) $(P6_RTL) $(P7_RTL) $(P8_RTL) $(P9_RTL) $(P10_RTL) $(P11_RTL) $(P3_RTL) tb/tb_soc_top.v
+		$(P1_RTL) $(P2_RTL) $(P4_RTL) $(P5_RTL) $(P6_RTL) $(P7_RTL) $(P8_RTL) $(P9_RTL) $(P10_RTL) $(P11_RTL) $(P13_RTL) $(P3_RTL) tb/tb_soc_top.v
 	$(VVP) $(BUILD)/tb_soc_top.vvp | tee $(BUILD)/soc.log
 	@grep -q "TEST PASSED" $(BUILD)/soc.log
 
@@ -130,4 +138,4 @@ firmware:
 clean:
 	rm -rf $(BUILD)
 
-.PHONY: all sim-dec sim-ic sim-sec sim-periph sim-intc sim-errmon sim-serial sim-gpio sim-adapter sim-arbiter sim-dma sim-spi sim-soc firmware clean
+.PHONY: all sim-dec sim-ic sim-sec sim-periph sim-intc sim-errmon sim-serial sim-gpio sim-adapter sim-arbiter sim-dma sim-spi sim-wdt sim-soc firmware clean

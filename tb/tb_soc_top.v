@@ -54,7 +54,10 @@ module tb_soc_top;
     localparam [31:0] MB_DMA_DST  = 32'h0000_4100;   // DMA destination buffer in SRAM
     localparam [31:0] MB_SPI_RX   = 32'h0000_2040;   // handler-read SPI RX byte (Phase 11)
     localparam [31:0] MB_SPI_ST   = 32'h0000_2044;   // handler-read SPI STATUS
-    localparam [31:0] MB_CLAIM    = 32'h0000_2048;   // handler CLAIM id (Phase 12; last = SPI)
+    localparam [31:0] MB_CLAIM    = 32'h0000_2048;   // handler CLAIM id (Phase 12; last = WDT)
+    localparam [31:0] MB_WDT_ST   = 32'h0000_204C;   // handler-read WDT STATUS (Phase 13)
+    localparam [31:0] MB_WDT_CNT  = 32'h0000_2050;   // handler WDT IRQ count
+    localparam [31:0] MB_WDT_VER  = 32'h0000_2054;   // main-read WDT VERSION
     localparam [31:0] MAGIC      = 32'h4F4D_494F;
     localparam integer MAX_CYCLES = 200000;
 
@@ -71,7 +74,11 @@ module tb_soc_top;
     wire        uart_tx_valid_o;
     wire        uart_serial_loop;   // TB external serial loopback TX->RX
     wire        timer_irq_o, timer_expired_o, uart_irq_o;
-    wire [4:0]  intc_pending_o;
+    wire [5:0]  intc_pending_o;
+    wire        wdt_reset_o;
+    integer     wdt_pulses = 0;   // init: sanitize task only runs between boots
+    always @(posedge clk)
+        if (wdt_reset_o) wdt_pulses = wdt_pulses + 1;
     wire        spi_mosi_loop;     // TB SPI loopback MOSI->MISO
     wire [7:0]  gpio_loop;        // TB external GPIO loopback pin0 out -> pin0 in
 
@@ -91,6 +98,7 @@ module tb_soc_top;
         .uart_irq_o(uart_irq_o), .intc_pending_o(intc_pending_o),
         .gpio_o(gpio_loop), .gpio_i(gpio_loop), .gpio_oe_o(),
         .spi_sclk_o(), .spi_mosi_o(spi_mosi_loop), .spi_miso_i(spi_mosi_loop), .spi_cs_o(),
+        .wdt_reset_o(wdt_reset_o), .wdt_expired_o(),
         .trap_o(trap_o)
     );
 
@@ -145,12 +153,16 @@ module tb_soc_top;
                 dut.u_sram0.mem[MB_ERR_ADDR >> 2] !== 32'h1000_0004 ||
                 dut.u_sram0.mem[MB_ERR_DATA >> 2] !== 32'hFFFF_FFFF ||
                 dut.u_sram0.mem[MB_IRQ_GPIO >> 2] !== 32'h0000_0001 ||
-                dut.u_sram0.mem[MB_FAULT_PC >> 2] !== 32'h0000_0194 ||
+                dut.u_sram0.mem[MB_FAULT_PC >> 2] !== 32'h0000_01A0 ||
                 dut.u_sram0.mem[MB_DMA_ST >> 2]   !== 32'h0000_0002 ||
                 dut.u_sram0.mem[MB_DMA_WORDS >> 2] !== 32'h0000_0004 ||
                 dut.u_sram0.mem[MB_SPI_RX >> 2] !== 32'h0000_0050 ||
                 dut.u_sram0.mem[MB_SPI_ST >> 2] !== 32'h0000_000A ||
-                dut.u_sram0.mem[MB_CLAIM >> 2] !== 32'h0000_0005) begin
+                dut.u_sram0.mem[MB_CLAIM >> 2] !== 32'h0000_0006 ||
+                dut.u_sram0.mem[MB_WDT_ST >> 2]  !== 32'h0000_0003 ||
+                dut.u_sram0.mem[MB_WDT_CNT >> 2] !== 32'h0000_0002 ||
+                dut.u_sram0.mem[MB_WDT_VER >> 2] !== 32'h5744_5431 ||
+                wdt_pulses !== 2) begin
                 errors = errors + 1;
                 $display("FAIL [%0s] mailbox pol=%h ctrl=%h hash=%h uart=%h timer=%h",
                          tag, dut.u_sram0.mem[MB_POLICY >> 2], dut.u_sram0.mem[MB_CTRL >> 2],
@@ -161,10 +173,11 @@ module tb_soc_top;
                 $display("FAIL [%0s] errlog mailbox st=%h addr=%h data=%h",
                          tag, dut.u_sram0.mem[MB_ERR_ST >> 2], dut.u_sram0.mem[MB_ERR_ADDR >> 2],
                          dut.u_sram0.mem[MB_ERR_DATA >> 2]);
-                $display("FAIL [%0s] faultpc mailbox q0=%h (exp 194)", tag, dut.u_sram0.mem[MB_FAULT_PC >> 2]);
+                $display("FAIL [%0s] faultpc mailbox q0=%h (exp 1a0)", tag, dut.u_sram0.mem[MB_FAULT_PC >> 2]);
                 $display("FAIL [%0s] dma mailbox st=%h words=%h dst0=%h", tag, dut.u_sram0.mem[MB_DMA_ST >> 2], dut.u_sram0.mem[MB_DMA_WORDS >> 2], dut.u_sram0.mem[MB_DMA_DST >> 2]);
                 $display("FAIL [%0s] spi mailbox rx=%h st=%h", tag, dut.u_sram0.mem[MB_SPI_RX >> 2], dut.u_sram0.mem[MB_SPI_ST >> 2]);
-                $display("FAIL [%0s] claim mailbox id=%h (exp 5=SPI)", tag, dut.u_sram0.mem[MB_CLAIM >> 2]);
+                $display("FAIL [%0s] claim mailbox id=%h (exp 6=WDT)", tag, dut.u_sram0.mem[MB_CLAIM >> 2]);
+                $display("FAIL [%0s] wdt mailbox st=%h cnt=%h ver=%h pulses=%0d (exp 3/2/57445431/2)", tag, dut.u_sram0.mem[MB_WDT_ST >> 2], dut.u_sram0.mem[MB_WDT_CNT >> 2], dut.u_sram0.mem[MB_WDT_VER >> 2], wdt_pulses);
                 $display("FAIL [%0s] gpio mailbox int_status=%h",
                          tag, dut.u_sram0.mem[MB_IRQ_GPIO >> 2]);
             end
@@ -230,6 +243,10 @@ module tb_soc_top;
             dut.u_sram0.mem[MB_SPI_RX >> 2] = 32'h0;
             dut.u_sram0.mem[MB_SPI_ST >> 2] = 32'h0;
             dut.u_sram0.mem[MB_CLAIM >> 2] = 32'h0;
+            dut.u_sram0.mem[MB_WDT_ST >> 2]  = 32'h0;
+            dut.u_sram0.mem[MB_WDT_CNT >> 2] = 32'h0;
+            dut.u_sram0.mem[MB_WDT_VER >> 2] = 32'h0;
+            wdt_pulses = 0;
             dut.u_sram0.mem[MB_DMA_DST >> 2] = 32'h0;
             dut.u_sram0.mem[(MB_DMA_DST >> 2) + 1] = 32'h0;
             dut.u_sram0.mem[(MB_DMA_DST >> 2) + 2] = 32'h0;

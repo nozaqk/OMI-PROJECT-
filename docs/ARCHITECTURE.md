@@ -15,7 +15,8 @@ OMI is a small RISC-V SoC built in verified phases:
 | 9 | Precise bus-error trap (OMI AXI adapter, CPU IRQ2) | `tb/tb_picorv32_adapter.v` (14 checks), `tb/tb_soc_top.v` (21 checks; mb[12]=fault PC+4) |
 | 10 | DMA copy engine + 2-to-1 AXI arbiter (CPU IRQ7) | `tb/tb_dma.v` (49 checks), `tb/tb_axi_lite_arbiter2.v` (9 checks), `tb/tb_soc_top.v` (24 checks) |
 | 11 | SPI master (modes 0-3 selectable, MSB/LSB, CPU IRQ8) | `tb/tb_spi_master.v` (53 checks), `tb/tb_soc_top.v` (24 checks; MOSI->MISO loopback) |
-| 12 | INTC priorities + PLIC-style claim/complete | `tb/tb_intc.v` (56 checks; +31 for PRIO/CLAIM), `tb/tb_soc_top.v` (24 checks; handler claims/completes, mb[18]=5 for SPI) |
+| 12 | INTC priorities + PLIC-style claim/complete | `tb/tb_intc.v` (56 checks; +31 for PRIO/CLAIM), `tb/tb_soc_top.v` (24 checks; handler claims/completes, mb[18]=6 for WDT) |
+| 13 | Watchdog timer (down-counter, KICK re-arm, CPU IRQ9) | `tb/tb_wdt.v` (74 checks), `tb/tb_soc_top.v` (24 checks; two expiries + 2 reset pulses counted) |
 
 ## Why AXI4-Lite (not full AXI4)
 
@@ -43,7 +44,7 @@ the same slave ports — the slaves already speak a clean channel protocol.
 - Slaves must accept AW and W independently (standard AXI-Lite practice);
   both OMI slaves do, and the Phase 2 TB tests W-before-AW directly.
 
-## Address map (v0.8)
+## Address map (v0.9)
 
 | Address | Size | Slave |
 |---------|------|-------|
@@ -56,6 +57,7 @@ the same slave ports — the slaves already speak a clean channel protocol.
 | `0x1000_5000` | 4 KiB window | GPIO (8 pins + edge IRQ, Phase 8) |
 | `0x1000_6000` | 4 KiB window | DMA registers (Phase 10; engine is bus master 1 via arbiter) |
 | `0x1000_7000` | 4 KiB window | SPI master (Phase 11) |
+| `0x1000_8000` | 4 KiB window | Watchdog timer (Phase 13) |
 | `0x2000_0000` | `ROM_DEPTH*4` (default 16 KiB) | Boot ROM (read-only; writes → SLVERR) |
 | anything else | — | DECERR |
 
@@ -129,6 +131,18 @@ programming; `tools/make_demo_firmware.py` generates both images.
   (BUSY/DONE W1C/RX_VALID/IRQ_PENDING), `VERSION`. One active-low CS,
   8-bit frames; level IRQ (DONE & IRQ_EN) via INTC local source 4 ->
   CPU `irq[8]`.
+- **WDT** (`omi_wdt_axi_lite`, Phase 13): `CTRL` (ENABLE/IRQ_EN;
+  ENABLE rising edge loads COUNT from LOAD and clears EXPIRED),
+  `STATUS` (EXPIRED/IRQ_PENDING; read returns flags then clears
+  EXPIRED but the counter stays halted at 0 — same halt idiom as the
+  timer), `COUNT` (RO down-counter), `LOAD` (reload value), `KICK`
+  (write: reload COUNT from LOAD, clear EXPIRED; works while
+  disabled), `VERSION`. Expiry sets EXPIRED, holds COUNT at 0, pulses
+  `wdt_reset_o` for one cycle and asserts the level IRQ via INTC
+  source 5 -> CPU `irq[9]`. LOAD=0 expires on the first tick after
+  enable/kick; a KICK in the final-count cycle suppresses the expiry
+  (write-wins priority). The reset pulse is a top-level output pin
+  only — it is not wired into the SoC reset tree.
 - **INTC** (`omi_intc_axi_lite`, Phase 5; priorities Phase 12): `CTRL`
   (GLOBAL_EN), `ENABLE` (per-source mask), `PENDING` (live sources &
   ENABLE & not-in-service), `VERSION`, `EOI_COUNT` (diagnostic
@@ -140,8 +154,8 @@ programming; `tools/make_demo_firmware.py` generates both images.
   no-ops), and `PRIOi` at +0x18.. (per-source priority, 0 at reset).
   CLAIM works regardless of GLOBAL_EN, like PENDING. Level-sensitive gated
   outputs feed CPU `irq[3]` (timer), `irq[4]` (UART RX), `irq[6]`
-  (GPIO, Phase 8), `irq[7]` (DMA, Phase 10) and `irq[8]` (SPI,
-  Phase 11). The handler
+  (GPIO, Phase 8), `irq[7]` (DMA, Phase 10), `irq[8]` (SPI,
+  Phase 11) and `irq[9]` (watchdog, Phase 13). The handler
   (in ROM at `0x2000_0800`, `PROGADDR_IRQ`) identifies sources from the
   PicoRV32 q1 pending mask, clears each source (timer STATUS read /
   UART DATA read), and `retirq`s. Two development catches are encoded in
@@ -249,7 +263,7 @@ The block is a policy store for the root of trust. Intended boot flow:
   elaboration is clean (no latches). No timing sign-off, CDC, or formal
   protocol proofs are claimed.
 
-## Next steps (suggested Phase 13+)
+## Next steps (suggested Phase 14+)
 
 1. Fetch-precise bus errors (today data faults trap precisely; fetch
    faults complete with word 0; the native core interface cannot

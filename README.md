@@ -61,6 +61,14 @@ OMI is a small RISC-V SoC built one verified module at a time:
   IRQ line until firmware completes it by writing the id back. The demo
   handler claims at entry (id in mb[18]) and completes before `retirq`;
   existing q1-mask dispatch is unchanged.
+- **Phase 13 — Watchdog timer:** down-counter WDT (`omi_wdt_axi_lite`,
+  `LOAD`/`KICK`/`STATUS` read-clear/`COUNT`/`VERSION`) at
+  `0x1000_8000`: expiry sets sticky EXPIRED, halts the counter at 0,
+  pulses `wdt_reset_o` (top-level pin for a future reset controller)
+  and raises a level IRQ via INTC source 5 -> CPU bit 9. STATUS reads
+  clear the flag but do not re-arm (KICK or re-enable required), like
+  the Phase 4 timer's halt. The demo expires twice (kick between),
+  verified via handler mailboxes and a TB pulse count.
 
 Design rationale, address map, and limitations: see
 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
@@ -81,6 +89,7 @@ make sim-adapter  # Phase 9 PicoRV32 AXI adapter / precise bus errors
 make sim-arbiter  # Phase 10 2-to-1 AXI arbiter
 make sim-dma      # Phase 10 DMA copy engine
 make sim-spi      # Phase 11 SPI master
+make sim-wdt      # Phase 13 watchdog timer
 make sim-soc      # Full SoC: ROM boot + lock + UART/timer + IRQs + bus errors + resets
 ```
 
