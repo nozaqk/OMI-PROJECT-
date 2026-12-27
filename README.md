@@ -139,8 +139,12 @@ docs/        ARCHITECTURE.md
 
 ## Status
 
-All phases simulate green (Icarus Verilog, `-g2012`). Known limits
-(single outstanding transaction, PicoRV32 adapter ignores bus error
-responses are now latched + IRQ'd by ERRLOG, though still deferred
-rather than precise traps; INTC has no priorities) are documented in
-`docs/ARCHITECTURE.md` along with suggested Phase 12 work.
+All phases simulate green (Icarus Verilog, `-g2012`; 14 testbenches,
+run with `make all`). Phase 12 added interrupt priorities to the INTC
+(static per-source `PRIOi` registers, 0 = unclaimable) and a PLIC-style
+`CLAIM`/complete path. Known limits (single outstanding transaction per
+channel, DMA single-beat, fetch-time bus errors complete with word 0,
+static INTC priorities with no threshold or preemption) are documented
+in `docs/ARCHITECTURE.md` under "Known limitations", along with suggested
+Phase 14+ work.
+
