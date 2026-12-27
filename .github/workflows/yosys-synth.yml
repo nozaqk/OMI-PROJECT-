@@ -1,0 +1,52 @@
+name: yosys-synth
+
+on:
+  push:
+    branches: [ci/yosys-synth]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  synth:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Yosys
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y yosys
+
+      - name: Build synthesis script
+        run: |
+          mkdir -p build
+          {
+            echo "read_verilog -sv $(ls rtl/*/*.v | tr '\n' ' ') third_party/picorv32/picorv32.v"
+            cat <<'YS'
+            hierarchy -check -top omi_soc_top
+            synth -top omi_soc_top -flatten
+            check -assert
+            tee -o build/synth_stat.txt stat
+            tee -o build/latch_count.txt select -count t:$dlatch t:$dlatchsr t:$adlatch t:$sr
+YS
+          } > build/synth.ys
+
+      - name: Run synthesis
+        run: yosys -l build/yosys.log -s build/synth.ys
+
+      - name: Report
+        if: always()
+        run: |
+          echo "== Cell statistics =="; cat build/synth_stat.txt 2>/dev/null || echo "(no stat output)"
+          echo "== Latch count =="; cat build/latch_count.txt 2>/dev/null || echo "(no latch count)"
+          echo "== Latch and check warnings =="; grep -iE "latch|warning|error" build/yosys.log | head -50 || true
+
+      - name: Upload synthesis logs and reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: synth-reports
+          path: build/
