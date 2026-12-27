@@ -23,16 +23,13 @@ jobs:
       - name: Build synthesis script
         run: |
           mkdir -p build
-          {
-            echo "read_verilog -sv $(ls rtl/*/*.v | tr '\n' ' ') third_party/picorv32/picorv32.v"
-            cat <<'YS'
-            hierarchy -check -top omi_soc_top
-            synth -top omi_soc_top -flatten
-            check -assert
-            tee -o build/synth_stat.txt stat
-            tee -o build/latch_count.txt select -count t:$dlatch t:$dlatchsr t:$adlatch t:$sr
-YS
-          } > build/synth.ys
+          echo "read_verilog -sv $(ls rtl/*/*.v | tr '\n' ' ') third_party/picorv32/picorv32.v" > build/synth.ys
+          echo "hierarchy -check -top omi_soc_top" >> build/synth.ys
+          echo "synth -top omi_soc_top -flatten" >> build/synth.ys
+          echo "check -assert" >> build/synth.ys
+          echo "tee -o build/synth_stat.txt stat" >> build/synth.ys
+          echo 'tee -o build/latch_count.txt select -count t:$dlatch t:$dlatchsr t:$adlatch t:$sr' >> build/synth.ys
+          cat build/synth.ys
 
       - name: Run synthesis
         run: yosys -l build/yosys.log -s build/synth.ys
