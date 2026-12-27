@@ -130,9 +130,10 @@ module omi_gpio_axi_lite #(
 
     // W1C clear mask for INT_STATUS, honouring byte strobes
     reg [WIDTH-1:0] clr_mask;
-    integer cb;
-    always @* begin
+    always @* begin : clr_mask_calc
+        integer cb;
         clr_mask = {WIDTH{1'b0}};
+        cb = 0;
         if ((commit_off == 32'h0C) && wr_commit && !wr_err) begin
             for (cb = 0; cb < WIDTH; cb = cb + 1)
                 if (commit_strb[cb/8])
