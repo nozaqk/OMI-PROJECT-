@@ -48,6 +48,10 @@ jobs:
               # CI-only: shrink the 32 KiB SRAM / 16 KiB ROM so the flow fits.
               # Memory area is NOT included in the reported numbers.
               "SYNTH_PARAMETERS": ["SRAM_DEPTH=256", "ROM_DEPTH=256"],
+              # Run 1 failed in global routing (GRT-0119 congestion). Lower
+              # density gives the router room. CI-only; no RTL change.
+              "FP_CORE_UTIL": 30,
+              "PL_TARGET_DENSITY": 0.45,
               "RUN_KLAYOUT_DRC": False,
               "RUN_LVS": False,
           }
