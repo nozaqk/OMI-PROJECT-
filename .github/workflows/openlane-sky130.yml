@@ -144,7 +144,16 @@ jobs:
           echo "== macro instance names in synthesized netlist (for MACRO_PLACEMENT_CFG) =="
           echo "-- netlists found:"; find openlane_run -name "*.v" -o -name "*.nl.v" -o -name "*.odb" 2>/dev/null | head -30 || true
           echo "-- macro lines:"; grep -rhoE "sky130_sram_2kbyte_1rw1r_32x512_8[^;]*" openlane_run 2>/dev/null | head -40 || true
-          echo "-- synthesis log (macro lines):"; grep -rhE "u_mac|g_bank" openlane_run/omi_soc_top/runs/sky130/logs 2>/dev/null | head -20 || true
+          echo "-- instance names as stored in the floorplan ODB:"
+          cat > openlane_run/list_macros.tcl <<'TCL'
+          read_db /work/openlane_run/omi_soc_top/runs/sky130/tmp/floorplan/3-initial_fp.odb
+          foreach i [[ord::get_db_block] getInsts] {
+              set n [$i getName]
+              if {[string match "*mac*" $n] || [string match "*g_bank*" $n]} { puts "ODBINST|$n" }
+          }
+          TCL
+          docker run --rm -v "$GITHUB_WORKSPACE":/work --entrypoint openroad efabless/openlane:$OL_TAG \
+            -no_init -exit /work/openlane_run/list_macros.tcl 2>&1 | grep ODBINST | head -40 || true
           echo "== synth stat (macro + std cell counts) =="
           for f in $(find openlane_run -name 'synth_stat*.txt' -o -name '*synth*stat*.rpt' | head -3); do echo "--- $f"; tail -30 "$f"; done
 
