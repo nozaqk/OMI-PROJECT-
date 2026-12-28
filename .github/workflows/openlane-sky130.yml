@@ -1,0 +1,87 @@
+name: openlane-sky130
+
+on:
+  workflow_dispatch:
+    inputs:
+      period_ns:
+        description: "Clock period in ns (target 20 = 50 MHz)"
+        required: false
+        default: "20"
+
+permissions:
+  contents: read
+
+jobs:
+  physical:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    env:
+      OL_TAG: "1.1.1"            # latest tagged OpenLane 1 release on Docker Hub
+      PDK: sky130A
+      PDK_ROOT: ${{ github.workspace }}/pdk
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Fetch OpenLane sources at the pinned tag
+        run: git clone --depth 1 --branch "$OL_TAG" https://github.com/The-OpenROAD-Project/OpenLane openlane
+
+      - name: Install sky130 PDK (via OpenLane's make pdk)
+        run: |
+          mkdir -p "$PDK_ROOT"
+          cd openlane && make pdk PDK_ROOT="$PDK_ROOT" PDK="$PDK" 2>&1 | tail -20
+          ls "$PDK_ROOT"
+
+      - name: Generate design config (reduced memory depth, CI-only)
+        run: |
+          mkdir -p openlane_run/omi_soc_top
+          python3 - "${{ inputs.period_ns || '20' }}" <<'PY'
+          import glob, json, sys
+          period = float(sys.argv[1])
+          srcs = sorted(glob.glob("rtl/*/*.v")) + ["third_party/picorv32/picorv32.v"]
+          cfg = {
+              "DESIGN_NAME": "omi_soc_top",
+              "VERILOG_FILES": srcs,
+              "CLOCK_PORT": "clk_i",
+              "CLOCK_PERIOD": period,
+              # CI-only: shrink the 32 KiB SRAM / 16 KiB ROM so the flow fits.
+              # Memory area is NOT included in the reported numbers.
+              "SYNTH_PARAMETERS": ["SRAM_DEPTH=256", "ROM_DEPTH=256"],
+              "RUN_KLAYOUT_DRC": False,
+              "RUN_LVS": False,
+          }
+          json.dump(cfg, open("openlane_run/omi_soc_top/config.json", "w"), indent=2)
+          print(json.dumps(cfg, indent=2))
+          PY
+          cp -r rtl third_party openlane_run/omi_soc_top/ 2>/dev/null || true
+
+      - name: Run OpenLane flow (sky130_fd_sc_hd)
+        run: |
+          cd openlane && make mount PDK_ROOT="$PDK_ROOT" PDK="$PDK" >/dev/null 2>&1 || true
+          cd "$GITHUB_WORKSPACE"
+          docker run --rm \
+            -v "$GITHUB_WORKSPACE":/work -v "$PDK_ROOT":"$PDK_ROOT" \
+            -e PDK_ROOT="$PDK_ROOT" -e PDK="$PDK" \
+            -w /work \
+            efabless/openlane:$OL_TAG \
+            flow.tcl -design /work/openlane_run/omi_soc_top -tag sky130 -overwrite
+
+      - name: Summarize area and timing
+        if: always()
+        run: |
+          RUN=$(ls -d openlane_run/omi_soc_top/runs/sky130 2>/dev/null)
+          M=$(ls -t "$RUN"/*/reports 2>/dev/null | head -1)
+          echo "## Sky130 physical summary (reduced memory depth)" >> "$GITHUB_STEP_SUMMARY"
+          F=$(find openlane_run -name metrics.csv | head -1)
+          if [ -n "$F" ]; then
+            grep -E "design__die__area|design__core__area|design__instance__area|design__instance__count|timing__setup__ws|timing__hold__ws|clock__period|power__total" "$F" \
+              | tee -a /tmp/m.txt >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "No metrics.csv produced — flow did not finish." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload flow results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: openlane-sky130
+          path: openlane_run/omi_soc_top/runs/
