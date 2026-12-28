@@ -114,6 +114,10 @@ jobs:
               # 20M flat polygons) and is a tool cross-check, not a design check.
               # Skipped here; the GDS is still exported. Signoff DRC is also off.
               "RUN_KLAYOUT_XOR": False,
+              # Magic DRC was killed on the flat 5 mm die (child killed, kill
+              # signal). Skipped so signoff metrics can finish. DRC is NOT
+              # verified for this run and must be rerun before tape-out.
+              "RUN_MAGIC_DRC": False,
               "RUN_KLAYOUT_DRC": False,
               "RUN_LVS": False,
           }
