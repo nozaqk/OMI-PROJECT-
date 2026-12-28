@@ -93,6 +93,10 @@ jobs:
               "MACRO_PLACEMENT_CFG": "openlane_run/omi_soc_top/macros.cfg",
               "FP_PDN_MACRO_HOOKS": hooks,
               "PL_TARGET_DENSITY": 0.30,
+              # base.sdc applies this as set_max_transition. The OpenRAM macro
+              # LIB pins carry max_transition 0.04 ns, which the resizer cannot
+              # meet (RSZ-0090). 1.5 ns is the flow's usual sky130 value.
+              "MAX_TRANSITION_CONSTRAINT": 1.5,
               "RUN_KLAYOUT_DRC": False,
               "RUN_LVS": False,
           }
