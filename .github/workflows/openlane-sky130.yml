@@ -2,7 +2,7 @@ name: openlane-sky130
 
 on:
   push:
-    branches: [ci/sky130-openlane]
+    branches: [feat/sky130-openram]
   workflow_dispatch:
     inputs:
       period_ns:
@@ -21,11 +21,15 @@ jobs:
       OL_TAG: "1.1.1"            # latest tagged OpenLane 1 release on Docker Hub
       PDK: sky130A
       PDK_ROOT: ${{ github.workspace }}/pdk
+      MACRO_NAME: sky130_sram_2kbyte_1rw1r_32x512_8
     steps:
       - uses: actions/checkout@v4
 
       - name: Fetch OpenLane sources at the pinned tag
         run: git clone --depth 1 --branch "$OL_TAG" https://github.com/The-OpenROAD-Project/OpenLane openlane
+
+      - name: Fetch Sky130 OpenRAM macros (not committed)
+        run: git clone --depth 1 https://github.com/VLSIDA/sky130_sram_macros sram_macros
 
       - name: Install sky130 PDK (via OpenLane's make pdk)
         run: |
@@ -33,37 +37,70 @@ jobs:
           cd openlane && make pdk PDK_ROOT="$PDK_ROOT" PDK="$PDK" 2>&1 | tail -20
           ls "$PDK_ROOT"
 
-      - name: Generate design config (reduced memory depth, CI-only)
+      - name: Generate design config and macro placement
         run: |
           mkdir -p openlane_run/omi_soc_top
           python3 - "${{ inputs.period_ns || '20' }}" <<'PY'
-          import glob, json, sys
+          import glob, json, os, sys
           period = float(sys.argv[1])
+          name = os.environ["MACRO_NAME"]
+
+          def one(pat):
+              hits = sorted(glob.glob(os.path.join("sram_macros", "**", pat), recursive=True))
+              if not hits:
+                  sys.exit("missing macro file: " + pat)
+              return hits[0]
+
+          v    = one(name + ".v")
+          lef  = one(name + ".lef")
+          gds  = one(name + ".gds")
+          lib  = one(name + "_TT_1p8V_25C.lib")
+
           srcs = sorted(glob.glob("rtl/*/*.v")) + ["third_party/picorv32/picorv32.v"]
+
+          # Floorplan: 16 macros for SRAM (u_sram0, 32 KiB) and 8 for ROM (u_rom,
+          # 16 KiB), each 2 KB = 683.1 x 416.54 um.  Macros stacked in the top
+          # half of a 3600 x 3600 um die; std cells fill the bottom/right.
+          MW, MH = 683.1, 416.54
+          cfg_lines = []
+          for i in range(16):                       # SRAM: 4 rows x 4
+              x = 100 + (i % 4) * 700
+              y = 100 + (i // 4) * 480
+              cfg_lines.append(f"u_sram0.g_bank[{i}].u_mac {x} {y} N")
+          for i in range(8):                        # ROM: 2 rows x 4
+              x = 100 + (i % 4) * 700
+              y = 2000 + (i // 4) * 480
+              cfg_lines.append(f"u_rom.g_bank[{i}].u_mac {x} {y} N")
+          open("openlane_run/omi_soc_top/macros.cfg", "w").write("\n".join(cfg_lines) + "\n")
+
+          hooks = [f"u_sram0.g_bank[{i}].u_mac VPWR VGND vccd1 vssd1" for i in range(16)] + \
+                  [f"u_rom.g_bank[{i}].u_mac VPWR VGND vccd1 vssd1" for i in range(8)]
+
           cfg = {
               "DESIGN_NAME": "omi_soc_top",
               "VERILOG_FILES": srcs,
+              # Macro behavioural models are blackboxes for synthesis; the
+              # SYNTHESIS define (set by Yosys) selects the macro banks in RTL.
+              "VERILOG_FILES_BLACKBOX": [v],
+              "EXTRA_LEFS": [lef],
+              "EXTRA_GDS_FILES": [gds],
+              "EXTRA_LIBS": [lib],
               "CLOCK_PORT": "clk_i",
               "CLOCK_PERIOD": period,
-              # CI-only: shrink the 32 KiB SRAM / 16 KiB ROM so the flow fits.
-              # Memory area is NOT included in the reported numbers.
-              "SYNTH_PARAMETERS": ["SRAM_DEPTH=256", "ROM_DEPTH=256"],
-              # Run 1 failed in global routing (GRT-0119 congestion). Lower
-              # density gives the router room. CI-only; no RTL change.
-              "FP_CORE_UTIL": 15,
-              "PL_TARGET_DENSITY": 0.30,
+              "FP_SIZING": "absolute",
+              "DIE_AREA": "0 0 3600 3600",
+              "MACRO_PLACEMENT_CFG": "openlane_run/omi_soc_top/macros.cfg",
+              "FP_PDN_MACRO_HOOKS": hooks,
+              "PL_TARGET_DENSITY": 0.40,
               "RUN_KLAYOUT_DRC": False,
               "RUN_LVS": False,
           }
           json.dump(cfg, open("openlane_run/omi_soc_top/config.json", "w"), indent=2)
           print(json.dumps(cfg, indent=2))
           PY
-          cp -r rtl third_party openlane_run/omi_soc_top/ 2>/dev/null || true
 
-      - name: Run OpenLane flow (sky130_fd_sc_hd)
+      - name: Run OpenLane flow (sky130_fd_sc_hd + OpenRAM macros)
         run: |
-          cd openlane && make mount PDK_ROOT="$PDK_ROOT" PDK="$PDK" >/dev/null 2>&1 || true
-          cd "$GITHUB_WORKSPACE"
           docker run --rm \
             -v "$GITHUB_WORKSPACE":/work -v "$PDK_ROOT":"$PDK_ROOT" \
             -e PDK_ROOT="$PDK_ROOT" -e PDK="$PDK" \
@@ -71,27 +108,41 @@ jobs:
             efabless/openlane:$OL_TAG \
             flow.tcl -design /work/openlane_run/omi_soc_top -tag sky130 -overwrite
 
-      - name: Summarize area and timing
+      - name: Print key physical metrics to job log
         if: always()
         run: |
-          RUN=$(ls -d openlane_run/omi_soc_top/runs/sky130 2>/dev/null)
-          M=$(ls -t "$RUN"/*/reports 2>/dev/null | head -1)
-          echo "## Sky130 physical summary (reduced memory depth)" >> "$GITHUB_STEP_SUMMARY"
-          F=$(find openlane_run -name metrics.csv | head -1)
-          if [ -n "$F" ]; then
-            grep -E "design__die__area|design__core__area|design__instance__area|design__instance__count|timing__setup__ws|timing__hold__ws|clock__period|power__total" "$F" \
-              | tee -a /tmp/m.txt >> "$GITHUB_STEP_SUMMARY"
-          else
-            echo "No metrics.csv produced — flow did not finish." >> "$GITHUB_STEP_SUMMARY"
-          fi
-
-      - name: Print synthesis and congestion diagnostics
-        if: always()
-        run: |
-          echo "== synth stat files =="; find openlane_run -iname "*stat*" | head -20
-          for f in $(find openlane_run -iname "*synth*stat*.rpt" -o -iname "*stat*.rpt" | head -5); do echo "--- $f"; tail -40 "$f"; done
-          echo "== congestion report =="; find openlane_run -name "*congestion*.rpt" -exec head -60 {} \; 2>/dev/null | head -80
-          echo "== metrics =="; find openlane_run -name metrics.csv -exec cat {} \; 2>/dev/null | cut -c1-240 | head -80
+          python3 - "${{ inputs.period_ns || '20' }}" <<'PY'
+          import csv, glob, sys
+          period = float(sys.argv[1])
+          files = glob.glob("openlane_run/omi_soc_top/runs/sky130/*/reports/metrics.csv") \
+                + glob.glob("openlane_run/omi_soc_top/**/metrics.csv", recursive=True)
+          if not files:
+              print("RESULT: no metrics.csv produced - flow did not reach the end")
+              sys.exit(0)
+          path = sorted(files, key=lambda p: __import__("os").path.getmtime(p))[-1]
+          rows = list(csv.DictReader(open(path)))
+          m = rows[-1] if rows else {}
+          keys = ["design__die__area", "design__core__area", "design__instance__area",
+                  "design__instance__count", "design__instance__count__class:macro",
+                  "timing__setup__ws", "timing__hold__ws", "route__drc_errors",
+                  "antenna__violating__nets", "flow__errors__count", "flow__warnings__count"]
+          print("=== OpenLane metrics:", path)
+          for k in keys:
+              print(f"{k} = {m.get(k, 'n/a')}")
+          try:
+              ws = float(m["timing__setup__ws"])
+              print(f"clock period = {period} ns, worst setup slack = {ws} ns")
+              print(f"min period = {period - ws:.3f} ns  ->  max clock = {1000.0/(period - ws):.1f} MHz")
+          except (KeyError, ValueError):
+              print("max clock: n/a (no setup slack metric)")
+          routed = any(glob.glob("openlane_run/omi_soc_top/runs/sky130/*/results/routing/*.def")) \
+                 or any(glob.glob("openlane_run/omi_soc_top/runs/sky130/*/results/*/*.def"))
+          print("ROUTING:", "DEF produced (routing finished)" if routed else "NO routed DEF found")
+          PY
+          echo "== global routing log tail =="
+          for f in $(find openlane_run -path '*logs/routing*' -name '*.log' | sort); do echo "--- $f"; tail -15 "$f"; done
+          echo "== synth stat (macro + std cell counts) =="
+          for f in $(find openlane_run -name 'synth_stat*.txt' -o -name '*synth*stat*.rpt' | head -3); do echo "--- $f"; tail -30 "$f"; done
 
       - name: Upload flow results
         if: always()
