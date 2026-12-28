@@ -114,11 +114,23 @@ jobs:
               # 20M flat polygons) and is a tool cross-check, not a design check.
               # Skipped here; the GDS is still exported. Signoff DRC is also off.
               "RUN_KLAYOUT_XOR": False,
+              # Antenna: more repair iterations and a heuristic diode pass.
+              "GRT_ANT_ITERS": 30,
+              "GRT_ANT_MARGIN": 20,
+              "RUN_HEURISTIC_DIODE_INSERTION": 1,
+              # Setup/hold: allow more buffer insertion in placement and routing.
+              "PL_RESIZER_SETUP_MAX_BUFFER_PERCENT": 20,
+              "PL_RESIZER_HOLD_MAX_BUFFER_PERCENT": 20,
+              "GLB_RESIZER_SETUP_MAX_BUFFER_PERCENT": 20,
+              "GLB_RESIZER_HOLD_MAX_BUFFER_PERCENT": 20,
               # Magic DRC was killed on the flat 5 mm die (child killed, kill
               # signal). Skipped so signoff metrics can finish. DRC is NOT
               # verified for this run and must be rerun before tape-out.
               "RUN_MAGIC_DRC": False,
-              "RUN_KLAYOUT_DRC": False,
+              # KLayout DRC on the streamed GDS replaces Magic DRC for this run.
+              "RUN_KLAYOUT_DRC": True,
+              "KLAYOUT_DRC_THREADS": 2,
+              "QUIT_ON_KLAYOUT_DRC": False,
               "RUN_LVS": False,
           }
           json.dump(cfg, open("openlane_run/omi_soc_top/config.json", "w"), indent=2)
@@ -211,6 +223,10 @@ jobs:
           PY
           echo "== signoff STA (worst slack / WNS / TNS lines) =="
           for f in $(find openlane_run/omi_soc_top/runs/sky130/logs -name '*sta*.log' | sort); do echo "--- $f"; grep -iE "worst slack|wns|tns|slack \(|max clock|min period" "$f" | tail -6; done || true
+          echo "== signoff reports: critical paths, antenna, slew =="
+          for f in $(find openlane_run/omi_soc_top/runs/sky130 -path '*report*' \( -name '*.rpt' -o -name '*.txt' \) | sort); do
+            if grep -qiE "slack|antenna|slew" "$f" 2>/dev/null; then echo "--- $f"; grep -iE -m 40 "slack|startpoint|endpoint|antenna|slew|violat" "$f" | head -40; fi
+          done || true
           echo "== congestion summary =="
           for f in $(find openlane_run -name '*congestion*.rpt' | head -2); do echo "--- $f"; head -60 "$f"; done || true
           grep -hE "GRT-0119|GRT-0096|overflow|Final usage|Via related" $(find openlane_run -path '*logs/routing*' -name '*.log') 2>/dev/null | head -30 || true
