@@ -117,6 +117,11 @@ jobs:
               # Antenna: more repair iterations and a heuristic diode pass.
               "GRT_ANT_ITERS": 30,
               "GRT_ANT_MARGIN": 20,
+              # Run 52380582541: antenna-repair reroute hit GRT-0232 (1 unit
+              # overflow near u_intc) at the default GRT_ADJUSTMENT 0.3, which
+              # removes 30% of routing capacity. 0.1 leaves more tracks for the
+              # repair pass; the die stays 5 x 5 mm.
+              "GRT_ADJUSTMENT": 0.1,
               "RUN_HEURISTIC_DIODE_INSERTION": 1,
               # Setup/hold: allow more buffer insertion in placement and routing.
               "PL_RESIZER_SETUP_MAX_BUFFER_PERCENT": 20,
