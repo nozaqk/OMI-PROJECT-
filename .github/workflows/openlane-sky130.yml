@@ -79,9 +79,9 @@ jobs:
           cfg = {
               "DESIGN_NAME": "omi_soc_top",
               "VERILOG_FILES": srcs,
-              # Macro behavioural models are blackboxes for synthesis; the
-              # SYNTHESIS define (set by Yosys) selects the macro banks in RTL.
-              "VERILOG_FILES_BLACKBOX": [v],
+              # The macro is a blackbox cell via its LIB/LEF (EXTRA_LIBS/EXTRA_LEFS).
+              # Its behavioural .v is NOT passed to OpenROAD/STA: it fails to parse.
+              # The SYNTHESIS define selects the macro banks in RTL.
               "EXTRA_LEFS": [lef],
               "EXTRA_GDS_FILES": [gds],
               "EXTRA_LIBS": [lib],
