@@ -142,7 +142,9 @@ jobs:
           echo "== global routing log tail =="
           for f in $(find openlane_run -path '*logs/routing*' -name '*.log' | sort); do echo "--- $f"; tail -15 "$f"; done
           echo "== macro instance names in synthesized netlist (for MACRO_PLACEMENT_CFG) =="
-          grep -rhE "sky130_sram_2kbyte_1rw1r_32x512_8" openlane_run/omi_soc_top/runs/sky130/results 2>/dev/null | head -40 || true
+          echo "-- netlists found:"; find openlane_run -name "*.v" -o -name "*.nl.v" -o -name "*.odb" 2>/dev/null | head -30 || true
+          echo "-- macro lines:"; grep -rhoE "sky130_sram_2kbyte_1rw1r_32x512_8[^;]*" openlane_run 2>/dev/null | head -40 || true
+          echo "-- synthesis log (macro lines):"; grep -rhE "u_mac|g_bank" openlane_run/omi_soc_top/runs/sky130/logs 2>/dev/null | head -20 || true
           echo "== synth stat (macro + std cell counts) =="
           for f in $(find openlane_run -name 'synth_stat*.txt' -o -name '*synth*stat*.rpt' | head -3); do echo "--- $f"; tail -30 "$f"; done
 
