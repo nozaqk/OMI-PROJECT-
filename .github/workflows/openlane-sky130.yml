@@ -141,6 +141,8 @@ jobs:
           PY
           echo "== global routing log tail =="
           for f in $(find openlane_run -path '*logs/routing*' -name '*.log' | sort); do echo "--- $f"; tail -15 "$f"; done
+          echo "== macro instance names in synthesized netlist (for MACRO_PLACEMENT_CFG) =="
+          grep -rhE "sky130_sram_2kbyte_1rw1r_32x512_8" openlane_run/omi_soc_top/runs/sky130/results 2>/dev/null | head -40 || true
           echo "== synth stat (macro + std cell counts) =="
           for f in $(find openlane_run -name 'synth_stat*.txt' -o -name '*synth*stat*.rpt' | head -3); do echo "--- $f"; tail -30 "$f"; done
 
