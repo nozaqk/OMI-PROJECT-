@@ -134,6 +134,49 @@ jobs:
             efabless/openlane:$OL_TAG \
             flow.tcl -design /work/openlane_run/omi_soc_top -tag sky130 -overwrite
 
+      - name: Package-boundary export (10 mm mobile and 35 mm laptop outlines)
+        if: success()
+        run: |
+          mkdir -p openlane_run
+          cat > openlane_run/package_boundary.py <<'PY'
+          import os
+          import pya
+
+          DIE = "/work/openlane_run/omi_soc_top/runs/sky130/results/signoff/omi_soc_top.gds"
+          OUT = "/work/openlane_run/omi_soc_top/runs/sky130/results/package"
+          os.makedirs(OUT, exist_ok=True)
+
+          def build(name, side_um):
+              lay = pya.Layout()
+              lay.read(DIE)
+              die = lay.top_cell()
+              dbu = lay.dbu                      # um per database unit
+              side = int(round(side_um / dbu))   # package side in dbu
+              bb = die.bbox()                    # routed die bbox in dbu
+              dx = side // 2 - bb.center().x
+              dy = side // 2 - bb.center().y
+              pkg = lay.create_cell(name)
+              pkg.insert(pya.CellInstArray(die.cell_index(), pya.Trans(dx, dy)))
+              # Package outline on a dedicated boundary layer (999/0).
+              pkg.shapes(lay.layer(999, 0)).insert(pya.Box(0, 0, side, side))
+              lay.write(f"{OUT}/{name}.gds")
+              with open(f"{OUT}/{name}.lef", "w") as f:
+                  f.write("VERSION 5.8 ;\nBUSBITCHARS \"[]\" ;\nDIVIDERCHAR \"/\" ;\n")
+                  f.write("UNITS\n  DATABASE MICRONS 1000 ;\nEND UNITS\n")
+                  f.write(f"MACRO {name}\n  CLASS BLOCK ;\n  ORIGIN 0 0 ;\n")
+                  f.write(f"  SIZE {side_um:.3f} BY {side_um:.3f} ;\n")
+                  f.write(f"  SYMMETRY X Y ;\nEND {name}\n\nEND LIBRARY\n")
+              print(f"{name}: package {side_um} x {side_um} um, die bbox "
+                    f"{(bb.width()*dbu):.1f} x {(bb.height()*dbu):.1f} um, "
+                    f"die placed at ({dx*dbu:.1f}, {dy*dbu:.1f}) um")
+
+          build("PKG_10MM_MOBILE", 10000.0)
+          build("PKG_35MM_LAPTOP", 35000.0)
+          PY
+          docker run --rm -v "$GITHUB_WORKSPACE":/work --entrypoint klayout \
+            efabless/openlane:$OL_TAG -b -r /work/openlane_run/package_boundary.py
+          ls -la openlane_run/omi_soc_top/runs/sky130/results/package/ || true
+
       - name: Print key physical metrics to job log
         if: always()
         run: |
@@ -153,6 +196,7 @@ jobs:
                   "timing__setup__ws", "timing__hold__ws", "route__drc_errors",
                   "antenna__violating__nets", "flow__errors__count", "flow__warnings__count"]
           print("=== OpenLane metrics:", path)
+          print(open(path).read()[:3000])
           for k in keys:
               print(f"{k} = {m.get(k, 'n/a')}")
           try:
