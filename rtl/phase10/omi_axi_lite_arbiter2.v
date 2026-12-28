@@ -15,12 +15,14 @@
 //   * Read direction: ownership acquired on arvalid (m0 priority),
 //     held until the R handshake completes; ar/r routed to the owner.
 //
-// A master must assert AW (not just W) to acquire write ownership -
-// both OMI masters assert AW+W together.  Ownership release takes
-// effect the cycle after the completing handshake, so a contending
-// master may wait one extra cycle (no combinational loops: grants are
-// registered, routing selects are combinational from the owner regs
-// plus the current request lines).
+// Either AW or W acquires write ownership (the request is
+// awvalid || wvalid).  Both OMI masters assert AW+W together.  A master
+// that sends W before AW owns the write channel until its B handshake,
+// so it must still send AW for that transfer to complete.
+// Ownership release takes effect the cycle after the completing
+// handshake, so a contending master may wait one extra cycle (no
+// combinational loops: grants are registered, routing selects are
+// combinational from the owner regs plus the current request lines).
 //
 // Resets: rst_n only (owners cleared).
 //============================================================================

@@ -8,7 +8,8 @@
 // Covers: reset reads, 4-word copy + DONE/IRQ/W1C, WORDS_DONE,
 // zero-length immediate DONE, read-error and write-error stop with
 // ERROR sticky, START-while-BUSY SLVERR + long transfer completion,
-// VERSION/RO/hole/misaligned rejection.
+// VERSION/RO/hole/misaligned rejection, and the same-cycle race where a
+// STATUS W1C lands in the cycle DONE or ERROR completes (completion must win).
 //============================================================================
 `timescale 1ns/1ps
 
@@ -208,6 +209,33 @@ module tb_dma;
         end
     endtask
 
+    // Drive a STATUS W1C so that it commits on the same clock edge the DMA
+    // accepts the final response: the B response of the last write
+    // (is_read=0) or the R response carrying the read error (is_read=1).
+    task w1c_on_response;
+        input [31:0] wdata;
+        input        is_read;
+        integer to;
+        begin
+            // entered on a negedge: check the current cycle before waiting
+            to = 0;
+            while (!(is_read ? (dut.m_state_q == 3'd2 && m_rvalid)
+                             : (dut.m_state_q == 3'd4 && m_bvalid)) && to < 500) begin
+                @(negedge clk); to = to + 1;
+            end
+            if (to >= 500) begin errors = errors + 1; $display("FAIL race: response never seen"); end
+            // this edge: DMA accepts the response AND the W1C commits
+            s_awaddr = BASE + 32'h10; s_awvalid = 1'b1;
+            s_wdata  = wdata; s_wstrb = 4'b1111; s_wvalid = 1'b1;
+            s_bready = 1'b1;
+            @(posedge clk);
+            @(negedge clk); s_awvalid = 1'b0; s_wvalid = 1'b0;
+            @(posedge clk);                  // B handshake for the W1C itself
+            @(negedge clk); s_bready = 1'b0;
+            checks = checks + 1;
+        end
+    endtask
+
     // --------------------------------------------------------------- tests
     initial begin
         errors = 0; checks = 0;
@@ -290,6 +318,34 @@ module tb_dma;
         check_write(BASE + 32'h40, 32'hFFFF_FFFF, SLVERR);     // hole
         check_read(BASE + 32'h40, 32'h0, SLVERR);
         check_read(BASE + 32'h01, 32'h0, SLVERR);              // misaligned read
+
+        // ---- same-cycle race: W1C(DONE|ERROR) lands on the DONE completion
+        // The completion must win: DONE stays set, IRQ stays high.
+        check_write(BASE + 32'h04, 32'h0000_0040, OKAY);       // SRC word16
+        check_write(BASE + 32'h08, 32'h0000_0300, OKAY);       // DST word192
+        check_write(BASE + 32'h0C, 32'h0000_0001, OKAY);       // LEN=1
+        check_write(BASE + 32'h00, 32'h0000_0003, OKAY);       // irq_en|start
+        w1c_on_response(32'h0000_0006, 1'b0);                  // clear DONE|ERROR
+        check_read(BASE + 32'h10, 32'h0000_0002, OKAY);        // DONE survived
+        check_read(BASE + 32'h14, 32'h0000_0001, OKAY);        // WORDS_DONE=1
+        check_val(irq_o === 1'b1, "race: irq high after DONE won");
+        check_val(mem[192] === 32'hC0DE_0010, "race: copied word landed");
+        check_write(BASE + 32'h10, 32'h0000_0002, OKAY);       // ordinary W1C DONE
+        check_val(irq_o === 1'b0, "race: irq drops after ordinary W1C");
+        check_read(BASE + 32'h10, 32'h0000_0000, OKAY);
+
+        // ---- same-cycle race: W1C(ERROR) lands on the read-error completion
+        // ERROR must win: ERROR stays set, DONE stays clear, IRQ stays high.
+        check_write(BASE + 32'h04, 32'h0000_0800, OKAY);       // SRC=DECERR
+        check_write(BASE + 32'h08, 32'h0000_0500, OKAY);
+        check_write(BASE + 32'h0C, 32'h0000_0001, OKAY);
+        check_write(BASE + 32'h00, 32'h0000_0003, OKAY);
+        w1c_on_response(32'h0000_0006, 1'b1);                  // clear DONE|ERROR
+        check_read(BASE + 32'h10, 32'h0000_0004, OKAY);        // ERROR survived
+        check_read(BASE + 32'h14, 32'h0000_0000, OKAY);        // WORDS_DONE=0
+        check_val(irq_o === 1'b1, "race: irq high after ERROR won");
+        check_write(BASE + 32'h10, 32'h0000_0004, OKAY);       // ordinary W1C ERROR
+        check_read(BASE + 32'h10, 32'h0000_0000, OKAY);
 
         if (errors == 0)
             $display("TEST PASSED (%0d checks)", checks);
