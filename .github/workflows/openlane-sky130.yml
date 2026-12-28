@@ -64,12 +64,12 @@ jobs:
           MW, MH = 683.1, 416.54
           cfg_lines = []
           for i in range(16):                       # SRAM: 4 rows x 4
-              x = 200 + (i % 4) * 900      # 683 um macro + ~217 um routing channel
-              y = 200 + (i // 4) * 600     # 417 um macro + ~183 um routing channel
+              x = 200 + (i % 4) * 1000     # 683 um macro + ~317 um routing channel
+              y = 200 + (i // 4) * 900     # 417 um macro + ~483 um routing channel
               cfg_lines.append(f"u_sram0.g_bank\\[{i}\\].u_mac {x} {y} N")
           for i in range(8):                        # ROM: 2 rows x 4
-              x = 200 + (i % 4) * 900
-              y = 2900 + (i // 4) * 600    # ROM block sits above the logic channel
+              x = 200 + (i % 4) * 1000
+              y = 3700 + (i // 4) * 600    # ROM block below SRAM, logic channel between
               cfg_lines.append(f"u_rom.g_bank\\[{i}\\].u_mac {x} {y} N")
           open("openlane_run/omi_soc_top/macros.cfg", "w").write("\n".join(cfg_lines) + "\n")
 
@@ -89,7 +89,7 @@ jobs:
               "CLOCK_PORT": "clk_i",
               "CLOCK_PERIOD": period,
               "FP_SIZING": "absolute",
-              "DIE_AREA": "0 0 4500 4500",
+              "DIE_AREA": "0 0 5000 5000",
               "MACRO_PLACEMENT_CFG": "openlane_run/omi_soc_top/macros.cfg",
               "FP_PDN_MACRO_HOOKS": hooks,
               "PL_TARGET_DENSITY": 0.30,
