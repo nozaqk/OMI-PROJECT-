@@ -27,6 +27,16 @@
 // writes while busy update the register file only; the running
 // transfer uses its START snapshot.
 //
+// Completion wins a same-cycle W1C: if a STATUS write that clears DONE or
+// ERROR commits on the same clock edge that the engine sets that bit, the
+// bit stays set (the clear is dropped), so no completion is lost.
+//
+// Unsupported (not checked by hardware; software must avoid them):
+//   - SRC or DST that is not 4-byte aligned. Only the register addresses
+//     are checked at START; the transfer uses the raw SRC/DST values.
+//   - A transfer whose SRC + 4*LEN or DST + 4*LEN passes 2^32. Address
+//     arithmetic is 32-bit and wraps silently to low memory.
+//
 // Resets: rst_n only.
 //============================================================================
 `timescale 1ns/1ps
@@ -110,6 +120,13 @@ module omi_dma_axi_lite #(
 
     wire busy = (m_state_q != M_IDLE);
     assign irq_o = (done_q || err_q) && irq_en_q;
+
+    // Completion events from the transfer FSM in this cycle. They win over a
+    // same-cycle STATUS W1C clear (see header).
+    wire fsm_done_set = (m_state_q == M_WR_B) && m_bvalid &&
+                        !resp_is_err(m_bresp) && (idx_q + 1'b1 >= snap_len_q);
+    wire fsm_err_set  = ((m_state_q == M_READ_W) && m_rvalid && resp_is_err(m_rresp)) ||
+                        ((m_state_q == M_WR_B)   && m_bvalid && resp_is_err(m_bresp));
 
     // --------------------------------------------------------- write chan
     localparam [1:0] W_COLLECT = 2'd0, W_RESP = 2'd1;
@@ -249,8 +266,8 @@ module omi_dma_axi_lite #(
 
     // ------------------------------------------- datapath sequential logic
     // Priority: master FSM transitions (incl. DONE/ERROR set) below, then
-    // register writes.  A STATUS W1C in the same cycle as completion
-    // loses to the completion (documented in header: clear after done).
+    // register writes.  A STATUS W1C in the same cycle as a completion does
+    // not clear that completion's bit (documented in header).
     integer b;
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
@@ -350,8 +367,9 @@ module omi_dma_axi_lite #(
                         if (commit_strb[b]) len_q[b*8 +: 8] <= commit_data[b*8 +: 8];
                     32'h10: begin
                         if (commit_strb[0]) begin
-                            if (commit_data[1]) done_q <= 1'b0;
-                            if (commit_data[2]) err_q  <= 1'b0;
+                            // A clear loses to a completion in the same cycle.
+                            if (commit_data[1] && !fsm_done_set) done_q <= 1'b0;
+                            if (commit_data[2] && !fsm_err_set)  err_q  <= 1'b0;
                         end
                     end
                     default: begin end
