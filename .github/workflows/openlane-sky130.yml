@@ -66,15 +66,15 @@ jobs:
           for i in range(16):                       # SRAM: 4 rows x 4
               x = 100 + (i % 4) * 700
               y = 100 + (i // 4) * 480
-              cfg_lines.append(f"u_sram0.g_bank[{i}].u_mac {x} {y} N")
+              cfg_lines.append(f"u_sram0.g_bank\\[{i}\\].u_mac {x} {y} N")
           for i in range(8):                        # ROM: 2 rows x 4
               x = 100 + (i % 4) * 700
               y = 2000 + (i // 4) * 480
-              cfg_lines.append(f"u_rom.g_bank[{i}].u_mac {x} {y} N")
+              cfg_lines.append(f"u_rom.g_bank\\[{i}\\].u_mac {x} {y} N")
           open("openlane_run/omi_soc_top/macros.cfg", "w").write("\n".join(cfg_lines) + "\n")
 
-          hooks = [f"u_sram0.g_bank[{i}].u_mac VPWR VGND vccd1 vssd1" for i in range(16)] + \
-                  [f"u_rom.g_bank[{i}].u_mac VPWR VGND vccd1 vssd1" for i in range(8)]
+          hooks = [f"u_sram0.g_bank\\[{i}\\].u_mac VPWR VGND vccd1 vssd1" for i in range(16)] + \
+                  [f"u_rom.g_bank\\[{i}\\].u_mac VPWR VGND vccd1 vssd1" for i in range(8)]
 
           cfg = {
               "DESIGN_NAME": "omi_soc_top",
