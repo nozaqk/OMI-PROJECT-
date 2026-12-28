@@ -1,6 +1,8 @@
 name: openlane-sky130
 
 on:
+  push:
+    branches: [ci/sky130-openlane]
   workflow_dispatch:
     inputs:
       period_ns:
