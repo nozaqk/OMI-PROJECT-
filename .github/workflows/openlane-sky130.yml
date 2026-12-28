@@ -50,8 +50,8 @@ jobs:
               "SYNTH_PARAMETERS": ["SRAM_DEPTH=256", "ROM_DEPTH=256"],
               # Run 1 failed in global routing (GRT-0119 congestion). Lower
               # density gives the router room. CI-only; no RTL change.
-              "FP_CORE_UTIL": 30,
-              "PL_TARGET_DENSITY": 0.45,
+              "FP_CORE_UTIL": 15,
+              "PL_TARGET_DENSITY": 0.30,
               "RUN_KLAYOUT_DRC": False,
               "RUN_LVS": False,
           }
@@ -84,6 +84,14 @@ jobs:
           else
             echo "No metrics.csv produced — flow did not finish." >> "$GITHUB_STEP_SUMMARY"
           fi
+
+      - name: Print synthesis and congestion diagnostics
+        if: always()
+        run: |
+          echo "== synth stat files =="; find openlane_run -iname "*stat*" | head -20
+          for f in $(find openlane_run -iname "*synth*stat*.rpt" -o -iname "*stat*.rpt" | head -5); do echo "--- $f"; tail -40 "$f"; done
+          echo "== congestion report =="; find openlane_run -name "*congestion*.rpt" -exec head -60 {} \; 2>/dev/null | head -80
+          echo "== metrics =="; find openlane_run -name metrics.csv -exec cat {} \; 2>/dev/null | cut -c1-240 | head -80
 
       - name: Upload flow results
         if: always()
