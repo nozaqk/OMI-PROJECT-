@@ -3,15 +3,21 @@ name: openlane-sky130
 on:
   push:
     branches: [feat/sky130-openram]
+    tags: ["v*"]
   workflow_dispatch:
     inputs:
       period_ns:
         description: "Clock period in ns (target 20 = 50 MHz)"
         required: false
         default: "20"
+      release_tag:
+        description: "Create a GitHub release with this tag (e.g. v0.1.0). Leave empty to only build the bundle."
+        required: false
+        default: ""
 
+# contents: write is needed to create the release. It applies to the whole job.
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   physical:
@@ -255,6 +261,75 @@ jobs:
             -no_init -exit /work/openlane_run/list_macros.tcl 2>&1 | grep ODBINST | head -40 || true
           echo "== synth stat (macro + std cell counts) =="
           for f in $(find openlane_run -name 'synth_stat*.txt' -o -name '*synth*stat*.rpt' | head -3); do echo "--- $f"; tail -30 "$f"; done
+
+      - name: Install KLayout and Xvfb (chip render and bundle)
+        if: success()
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq klayout xvfb
+          klayout -v
+
+      - name: Locate signoff GDS and final LEF
+        if: success()
+        id: locate
+        run: |
+          set -euo pipefail
+          gds=$(find openlane_run/omi_soc_top/runs/sky130/results/signoff -name 'omi_soc_top.gds' | head -1)
+          lef=$(find openlane_run/omi_soc_top/runs/sky130/results/final -name 'omi_soc_top.lef' | head -1)
+          test -n "$gds" && test -n "$lef"
+          echo "gds=$gds" >> "$GITHUB_OUTPUT"
+          echo "lef=$lef" >> "$GITHUB_OUTPUT"
+          ls -la "$gds" "$lef"
+
+      - name: Render routed chip layout to PNG (KLayout, headless)
+        if: success()
+        env:
+          GDS: ${{ steps.locate.outputs.gds }}
+          PNG: ${{ github.workspace }}/omi_soc_top_layout.png
+        run: |
+          set -euo pipefail
+          xvfb-run -a klayout -nc -r tools/render_gds.py
+          test -s "$PNG"
+          ls -la "$PNG"
+
+      - name: Bundle GDS, LEF and render into a zip
+        if: success()
+        env:
+          GDS: ${{ steps.locate.outputs.gds }}
+          LEF: ${{ steps.locate.outputs.lef }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist/omi_soc_top
+          cp "$GDS" dist/omi_soc_top/omi_soc_top.gds
+          cp "$LEF" dist/omi_soc_top/omi_soc_top.lef
+          cp omi_soc_top_layout.png dist/omi_soc_top/omi_soc_top_layout.png
+          cat > dist/omi_soc_top/README.txt <<'TXT'
+          omi_soc_top: Sky130 OpenLane signoff-stage layout (PROVISIONAL, not DRC-verified)
+          - omi_soc_top.gds  flat routed layout (5 x 5 mm die, OpenRAM macros included)
+          - omi_soc_top.lef  abstract view for the top level
+          - omi_soc_top_layout.png  overview render of the GDS
+          Open items: setup ~30 MHz at 20 ns, hold violations, antenna violations,
+          DRC and LVS not run, macro-pin slew relaxed to 1.5 ns. See the repo issues #9-#13.
+          TXT
+          (cd dist && zip -qr "omi-soc-top-${GITHUB_REF_NAME:-manual}.zip" omi_soc_top)
+          ls -la dist/*.zip
+          unzip -l dist/*.zip
+
+      - name: Create GitHub release with the bundle
+        if: success() && (startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.release_tag != ''))
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          zip=$(ls dist/*.zip)
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$zip" --clobber
+          else
+            gh release create "$TAG" "$zip" --target "$GITHUB_SHA" \
+              --title "omi_soc_top ${TAG}" \
+              --notes "Routed Sky130 layout (GDS + LEF + PNG). PROVISIONAL: DRC and LVS not run; setup about 30 MHz at 20 ns; hold and antenna violations open (see issues #9-#13). Not for tape-out."
+          fi
 
       - name: Upload flow results
         if: always()
