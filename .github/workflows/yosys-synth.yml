@@ -20,10 +20,18 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y yosys
 
+      - name: Fetch Sky130 OpenRAM macros (liberty only, not committed)
+        run: git clone --depth 1 https://github.com/VLSIDA/sky130_sram_macros sram_macros
+
       - name: Build synthesis script
         run: |
           mkdir -p build
+          LIB=$(find sram_macros -name 'sky130_sram_2kbyte_1rw1r_32x512_8_TT_1p8V_25C.lib' | head -1)
+          test -n "$LIB" || { echo "macro liberty not found"; exit 1; }
           echo "read_verilog -sv $(ls rtl/*/*.v | tr '\n' ' ') third_party/picorv32/picorv32.v" > build/synth.ys
+          # RTL instantiates the OpenRAM 2 KB macro under `ifdef SYNTHESIS;
+          # load it as a liberty blackbox so hierarchy resolves.
+          echo "read_liberty -lib $LIB" >> build/synth.ys
           echo "hierarchy -check -top omi_soc_top" >> build/synth.ys
           echo "synth -top omi_soc_top -flatten" >> build/synth.ys
           echo "check -assert" >> build/synth.ys
